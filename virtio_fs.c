@@ -1927,7 +1927,7 @@ static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *
 	iov_iter_revert(from, sizeof(oh));
 	if (oh.unique || oh.len != count ||
 	    (oh.error != FUSE_NOTIFY_INVAL_INODE && oh.error != FUSE_NOTIFY_INVAL_ENTRY &&
-	     oh.error != FUSE_NOTIFY_DELETE))
+	     oh.error != FUSE_NOTIFY_DELETE && oh.error != FUSE_NOTIFY_INC_EPOCH))
 		return -EINVAL;
 
 	fs = virtio_fs_find_instance(nf->tag);

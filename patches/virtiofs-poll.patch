@@ -1,5 +1,5 @@
 diff --git a/virtio_fs.c b/virtio_fs.c
-index e33241e..1c40c57 100644
+index e33241e..685b822 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -19,9 +19,15 @@
@@ -263,7 +263,7 @@ index e33241e..1c40c57 100644
 +	iov_iter_revert(from, sizeof(oh));
 +	if (oh.unique || oh.len != count ||
 +	    (oh.error != FUSE_NOTIFY_INVAL_INODE && oh.error != FUSE_NOTIFY_INVAL_ENTRY &&
-+	     oh.error != FUSE_NOTIFY_DELETE))
++	     oh.error != FUSE_NOTIFY_DELETE && oh.error != FUSE_NOTIFY_INC_EPOCH))
 +		return -EINVAL;
 +
 +	fs = virtio_fs_find_instance(nf->tag);
