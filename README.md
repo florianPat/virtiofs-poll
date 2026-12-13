@@ -25,4 +25,7 @@ then write one complete FUSE notification (`fuse_out_header` with `unique` 0, `I
 `fuse_dev_operations.write_iter`, so fuse core stays untouched. `../notify-agent` forwards libkrun's
 notifications from vsock port 1030 to this device.
 
-Known limit: a write racing with the unmount of that tag can use a freed `fuse_dev`.
+A write takes its own reference on the FUSE connection while a lock keeps the mount's `fuse_dev` alive, and
+sends through a private `fuse_dev`, so it cannot race with an unmount; without a mount it fails with
+`ENODEV`. `tests/notify-unmount-stress.sh` hammers writes while unmounting and mounting the share in a loop
+(boot with `slub_debug=FZPU`).

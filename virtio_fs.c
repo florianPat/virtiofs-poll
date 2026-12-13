@@ -38,6 +38,8 @@ MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply 
  * mutual exclusion in device removal and mounting path
  */
 static DEFINE_MUTEX(virtio_fs_mutex);
+/* Orders /dev/virtiofs-notify's lookup of a request queue's fuse_dev against its freeing. */
+static DEFINE_SPINLOCK(virtio_fs_notify_lock);
 static LIST_HEAD(virtio_fs_instances);
 
 /* The /sys/fs/virtio_fs/ kset */
@@ -488,12 +490,15 @@ static void virtio_fs_free_devs(struct virtio_fs *fs)
 
 	for (i = 0; i < fs->nvqs; i++) {
 		struct virtio_fs_vq *fsvq = &fs->vqs[i];
+		struct fuse_dev *fud;
 
-		if (!fsvq->fud)
-			continue;
-
-		fuse_dev_free(fsvq->fud);
+		spin_lock(&virtio_fs_notify_lock);
+		fud = fsvq->fud;
 		fsvq->fud = NULL;
+		spin_unlock(&virtio_fs_notify_lock);
+
+		if (fud)
+			fuse_dev_free(fud);
 	}
 }
 
@@ -1911,6 +1916,7 @@ static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *
 	size_t count = iov_iter_count(from);
 	struct fuse_out_header oh;
 	struct virtio_fs *fs;
+	struct fuse_conn *fc = NULL;
 	struct fuse_dev *fud;
 	struct file fake = {};
 	struct kiocb kiocb;
@@ -1927,19 +1933,30 @@ static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *
 	fs = virtio_fs_find_instance(nf->tag);
 	if (!fs)
 		return -ENODEV;
-	/* shortcut: an unmount racing with this write can free fud; fine for the lab, not for a product. */
-	fud = fs->nvqs > VQ_REQUEST ? READ_ONCE(fs->vqs[VQ_REQUEST].fud) : NULL;
-	if (!fud) {
-		ret = -ENODEV;
-		goto out;
-	}
 
-	/* fuse_dev_write() only takes the fuse_dev from the file. */
+	/*
+	 * Unmount frees the mount's fuse_devs and with them their fuse_conn references, so take our
+	 * own reference while the lock keeps the request queue's fuse_dev alive. Its fc is NULL
+	 * between fuse_dev_alloc() and fuse_dev_install() in fill_super.
+	 */
+	spin_lock(&virtio_fs_notify_lock);
+	fud = fs->nvqs > VQ_REQUEST ? fs->vqs[VQ_REQUEST].fud : NULL;
+	if (fud && READ_ONCE(fud->fc))
+		fc = fuse_conn_get(fud->fc);
+	spin_unlock(&virtio_fs_notify_lock);
+	virtio_fs_put(fs);
+	if (!fc)
+		return -ENODEV;
+
+	/* A private fuse_dev on the connection, since fuse_dev_write() takes the fc from the file's. */
+	fud = fuse_dev_alloc_install(fc);
+	fuse_conn_put(fc);
+	if (!fud)
+		return -ENOMEM;
 	fake.private_data = fud;
 	init_sync_kiocb(&kiocb, &fake);
 	ret = fuse_dev_operations.write_iter(&kiocb, from);
-out:
-	virtio_fs_put(fs);
+	fuse_dev_free(fud);
 	return ret;
 }
 
