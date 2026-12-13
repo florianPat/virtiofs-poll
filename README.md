@@ -15,3 +15,14 @@ Build and install in the guest (needs `linux-headers-$(uname -r)`), then reboot 
     echo 'options virtiofs poll_us=50' | sudo tee /etc/modprobe.d/virtiofs-poll.conf
 
 `/sys/module/virtiofs/parameters/poll_us` can be changed at run time.
+
+## /dev/virtiofs-notify
+
+virtio-fs in Linux has no queue for messages from the device, so the host cannot send FUSE
+notifications. The module adds a misc device: set the mount tag with ioctl `_IOW('v', 1, char[36])`,
+then write one complete FUSE notification (`fuse_out_header` with `unique` 0, `INVAL_INODE`,
+`INVAL_ENTRY` or `DELETE`) per write. It is handed to the mount's FUSE connection through the exported
+`fuse_dev_operations.write_iter`, so fuse core stays untouched. `../notify-agent` forwards libkrun's
+notifications from vsock port 1030 to this device.
+
+Known limit: a write racing with the unmount of that tag can use a freed `fuse_dev`.

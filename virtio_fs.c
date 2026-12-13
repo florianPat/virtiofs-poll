@@ -19,6 +19,7 @@
 #include <linux/highmem.h>
 #include <linux/cleanup.h>
 #include <linux/uio.h>
+#include <linux/miscdevice.h>
 #include <linux/sched/clock.h>
 #include "fuse_i.h"
 #include "fuse_dev_i.h"
@@ -1869,6 +1870,94 @@ static void virtio_fs_sysfs_exit(void)
 	virtio_fs_kset = NULL;
 }
 
+/*
+ * /dev/virtiofs-notify: a process the host talks to (over vsock) writes FUSE notifications for the
+ * mount with a given tag, one complete message per write. virtio-fs has no queue for messages from
+ * the device, so this is how they reach the FUSE connection.
+ */
+#define VIRTIOFS_NOTIFY_SET_TAG _IOW('v', 1, char[36])
+
+struct virtio_fs_notify_file {
+	char tag[37];
+};
+
+static int virtio_fs_notify_open(struct inode *inode, struct file *file)
+{
+	file->private_data = kzalloc(sizeof(struct virtio_fs_notify_file), GFP_KERNEL);
+	return file->private_data ? 0 : -ENOMEM;
+}
+
+static int virtio_fs_notify_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
+static long virtio_fs_notify_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct virtio_fs_notify_file *nf = file->private_data;
+
+	if (cmd != VIRTIOFS_NOTIFY_SET_TAG)
+		return -ENOTTY;
+	if (copy_from_user(nf->tag, (void __user *)arg, sizeof(nf->tag) - 1))
+		return -EFAULT;
+	nf->tag[sizeof(nf->tag) - 1] = '\0';
+	return 0;
+}
+
+static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct virtio_fs_notify_file *nf = iocb->ki_filp->private_data;
+	size_t count = iov_iter_count(from);
+	struct fuse_out_header oh;
+	struct virtio_fs *fs;
+	struct fuse_dev *fud;
+	struct file fake = {};
+	struct kiocb kiocb;
+	ssize_t ret;
+
+	if (count < sizeof(oh) || copy_from_iter(&oh, sizeof(oh), from) != sizeof(oh))
+		return -EINVAL;
+	iov_iter_revert(from, sizeof(oh));
+	if (oh.unique || oh.len != count ||
+	    (oh.error != FUSE_NOTIFY_INVAL_INODE && oh.error != FUSE_NOTIFY_INVAL_ENTRY &&
+	     oh.error != FUSE_NOTIFY_DELETE))
+		return -EINVAL;
+
+	fs = virtio_fs_find_instance(nf->tag);
+	if (!fs)
+		return -ENODEV;
+	/* shortcut: an unmount racing with this write can free fud; fine for the lab, not for a product. */
+	fud = fs->nvqs > VQ_REQUEST ? READ_ONCE(fs->vqs[VQ_REQUEST].fud) : NULL;
+	if (!fud) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* fuse_dev_write() only takes the fuse_dev from the file. */
+	fake.private_data = fud;
+	init_sync_kiocb(&kiocb, &fake);
+	ret = fuse_dev_operations.write_iter(&kiocb, from);
+out:
+	virtio_fs_put(fs);
+	return ret;
+}
+
+static const struct file_operations virtio_fs_notify_fops = {
+	.owner = THIS_MODULE,
+	.open = virtio_fs_notify_open,
+	.release = virtio_fs_notify_release,
+	.unlocked_ioctl = virtio_fs_notify_ioctl,
+	.write_iter = virtio_fs_notify_write_iter,
+};
+
+static struct miscdevice virtio_fs_notify_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "virtiofs-notify",
+	.fops = &virtio_fs_notify_fops,
+	.mode = 0600,
+};
+
 static int __init virtio_fs_init(void)
 {
 	int ret;
@@ -1885,6 +1974,12 @@ static int __init virtio_fs_init(void)
 	if (ret < 0)
 		goto unregister_virtio_driver;
 
+	ret = misc_register(&virtio_fs_notify_dev);
+	if (ret < 0) {
+		unregister_filesystem(&virtio_fs_type);
+		goto unregister_virtio_driver;
+	}
+
 	return 0;
 
 unregister_virtio_driver:
@@ -1897,6 +1992,7 @@ module_init(virtio_fs_init);
 
 static void __exit virtio_fs_exit(void)
 {
+	misc_deregister(&virtio_fs_notify_dev);
 	unregister_filesystem(&virtio_fs_type);
 	unregister_virtio_driver(&virtio_fs_driver);
 	virtio_fs_sysfs_exit();
