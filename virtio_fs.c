@@ -19,8 +19,13 @@
 #include <linux/highmem.h>
 #include <linux/cleanup.h>
 #include <linux/uio.h>
+#include <linux/sched/clock.h>
 #include "fuse_i.h"
 #include "fuse_dev_i.h"
+
+static unsigned int poll_us;
+module_param(poll_us, uint, 0644);
+MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
 
 /* Used to help calculate the FUSE connection's max_pages limit for a request's
  * size. Parts of the struct fuse_req are sliced into scattergather lists in
@@ -807,32 +812,12 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
 	kfree(w);
 }
 
-static void virtio_fs_requests_done_work(struct work_struct *work)
+static void virtio_fs_end_reqs(struct virtio_fs_vq *fsvq, struct list_head *reqs)
 {
-	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
-						 done_work);
-	struct fuse_pqueue *fpq = &fsvq->fud->pq;
-	struct virtqueue *vq = fsvq->vq;
 	struct fuse_req *req;
 	struct fuse_req *next;
-	unsigned int len;
-	LIST_HEAD(reqs);
 
-	/* Collect completed requests off the virtqueue */
-	spin_lock(&fsvq->lock);
-	do {
-		virtqueue_disable_cb(vq);
-
-		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
-			spin_lock(&fpq->lock);
-			list_move_tail(&req->list, &reqs);
-			spin_unlock(&fpq->lock);
-		}
-	} while (!virtqueue_enable_cb(vq));
-	spin_unlock(&fsvq->lock);
-
-	/* End requests */
-	list_for_each_entry_safe(req, next, &reqs, list) {
+	list_for_each_entry_safe(req, next, reqs, list) {
 		list_del_init(&req->list);
 
 		/* blocking async request completes in a worker context */
@@ -854,6 +839,96 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
 	if (!list_empty(&fsvq->queued_reqs))
 		schedule_work(&fsvq->dispatch_work);
 	spin_unlock(&fsvq->lock);
+}
+
+static void virtio_fs_requests_done_work(struct work_struct *work)
+{
+	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+						 done_work);
+	struct fuse_pqueue *fpq = &fsvq->fud->pq;
+	struct virtqueue *vq = fsvq->vq;
+	struct fuse_req *req;
+	unsigned int len;
+	LIST_HEAD(reqs);
+
+	/* Collect completed requests off the virtqueue */
+	spin_lock(&fsvq->lock);
+	do {
+		virtqueue_disable_cb(vq);
+
+		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
+			spin_lock(&fpq->lock);
+			list_move_tail(&req->list, &reqs);
+			spin_unlock(&fpq->lock);
+		}
+	} while (!virtqueue_enable_cb(vq));
+	spin_unlock(&fsvq->lock);
+
+	virtio_fs_end_reqs(fsvq, &reqs);
+}
+
+/* Ends the requests the device has completed, without touching the interrupt state. */
+static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
+{
+	struct fuse_pqueue *fpq = &fsvq->fud->pq;
+	struct fuse_req *req;
+	unsigned int len;
+	LIST_HEAD(reqs);
+
+	spin_lock(&fsvq->lock);
+	while ((req = virtqueue_get_buf(fsvq->vq, &len)) != NULL) {
+		spin_lock(&fpq->lock);
+		list_move_tail(&req->list, &reqs);
+		spin_unlock(&fpq->lock);
+	}
+	spin_unlock(&fsvq->lock);
+
+	virtio_fs_end_reqs(fsvq, &reqs);
+}
+
+static bool virtio_fs_should_poll(struct fuse_req *req)
+{
+	if (!READ_ONCE(poll_us) || test_bit(FR_BACKGROUND, &req->flags) ||
+	    !test_bit(FR_ISREPLY, &req->flags) || in_atomic() || irqs_disabled())
+		return false;
+
+	/* Data transfers and lock waits outlast a poll window. */
+	switch (req->in.h.opcode) {
+	case FUSE_READ:
+	case FUSE_WRITE:
+	case FUSE_FSYNC:
+	case FUSE_FSYNCDIR:
+	case FUSE_FLUSH:
+	case FUSE_SETLKW:
+	case FUSE_FALLOCATE:
+	case FUSE_COPY_FILE_RANGE:
+	case FUSE_COPY_FILE_RANGE_64:
+	case FUSE_SETUPMAPPING:
+	case FUSE_REMOVEMAPPING:
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Waits for the reply of a synchronous request the caller holds a reference to, with the
+ * queue's interrupt off, and ends it here.
+ */
+static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
+{
+	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
+
+	spin_lock(&fsvq->lock);
+	virtqueue_disable_cb(fsvq->vq);
+	spin_unlock(&fsvq->lock);
+
+	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end) {
+		virtio_fs_end_used_reqs(fsvq);
+		cpu_relax();
+	}
+
+	/* Re-arms the interrupt and ends whatever completed meanwhile. */
+	virtio_fs_requests_done_work(&fsvq->done_work);
 }
 
 static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
@@ -1476,6 +1551,7 @@ out:
 
 static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 {
+	bool poll;
 	unsigned int queue_id;
 	struct virtio_fs *fs;
 	struct virtio_fs_vq *fsvq;
@@ -1495,6 +1571,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 		 queue_id);
 
 	fsvq = &fs->vqs[queue_id];
+	/* Decided before queueing: a background request may be freed as soon as it is queued. */
+	poll = virtio_fs_should_poll(req);
 	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
 	if (ret < 0) {
 		if (ret == -ENOSPC) {
@@ -1518,6 +1596,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 		spin_unlock(&fsvq->lock);
 		return;
 	}
+
+	if (poll)
+		virtio_fs_poll_req(fsvq, req);
 }
 
 static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
