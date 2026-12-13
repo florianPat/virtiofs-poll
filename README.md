@@ -9,10 +9,26 @@ it itself, so the reply needs no interrupt, workqueue run and wakeup. Data trans
 The FUSE core is built into the Ubuntu kernel, so this only changes the transport module; the headers must
 match the running kernel exactly.
 
-Build and install in the guest (needs `linux-headers-$(uname -r)`), then reboot or reload `virtiofs`:
+Install in the guest with DKMS (needs `dkms` and `linux-headers-$(uname -r)`), then reboot or reload
+`virtiofs`:
 
-    make && sudo make install
+    sudo mkdir -p /usr/src/virtiofs-poll-1
+    sudo cp -r Kbuild Makefile dkms.conf prepare-source.sh *.c *.h patches /usr/src/virtiofs-poll-1/
+    sudo dkms install virtiofs-poll/1
     echo 'options virtiofs poll_us=50' | sudo tee /etc/modprobe.d/virtiofs-poll.conf
+
+### Kernel updates
+
+DKMS builds the module for every kernel apt installs. The private FUSE headers must match that kernel, so
+`prepare-source.sh` fetches its `fs/fuse` files from Ubuntu's kernel git (tag `Ubuntu-<version>`) and
+applies `patches/virtiofs-poll.patch`. If the kernel is not a 7.0 Ubuntu kernel, the download fails or the
+patch does not apply, the build fails and the stock `virtiofs` module is used after the reboot: the share
+still works, but without polling, and without `/dev/virtiofs-notify` the notify agent cannot connect, so
+libkrun keeps the short cache timeouts. Nothing pins the kernel.
+
+After changing the sources, regenerate the patch against the import:
+
+    git diff 77929e5 HEAD -- virtio_fs.c fuse_i.h fuse_dev_i.h args.h > patches/virtiofs-poll.patch
 
 `/sys/module/virtiofs/parameters/poll_us` can be changed at run time.
 

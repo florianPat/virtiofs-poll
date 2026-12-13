@@ -1,0 +1,337 @@
+diff --git a/virtio_fs.c b/virtio_fs.c
+index e33241e..1c40c57 100644
+--- a/virtio_fs.c
++++ b/virtio_fs.c
+@@ -19,9 +19,15 @@
+ #include <linux/highmem.h>
+ #include <linux/cleanup.h>
+ #include <linux/uio.h>
++#include <linux/miscdevice.h>
++#include <linux/sched/clock.h>
+ #include "fuse_i.h"
+ #include "fuse_dev_i.h"
+ 
++static unsigned int poll_us;
++module_param(poll_us, uint, 0644);
++MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
++
+ /* Used to help calculate the FUSE connection's max_pages limit for a request's
+  * size. Parts of the struct fuse_req are sliced into scattergather lists in
+  * addition to the pages used, so this can help account for that overhead.
+@@ -32,6 +38,8 @@
+  * mutual exclusion in device removal and mounting path
+  */
+ static DEFINE_MUTEX(virtio_fs_mutex);
++/* Orders /dev/virtiofs-notify's lookup of a request queue's fuse_dev against its freeing. */
++static DEFINE_SPINLOCK(virtio_fs_notify_lock);
+ static LIST_HEAD(virtio_fs_instances);
+ 
+ /* The /sys/fs/virtio_fs/ kset */
+@@ -482,12 +490,15 @@ static void virtio_fs_free_devs(struct virtio_fs *fs)
+ 
+ 	for (i = 0; i < fs->nvqs; i++) {
+ 		struct virtio_fs_vq *fsvq = &fs->vqs[i];
++		struct fuse_dev *fud;
+ 
+-		if (!fsvq->fud)
+-			continue;
+-
+-		fuse_dev_free(fsvq->fud);
++		spin_lock(&virtio_fs_notify_lock);
++		fud = fsvq->fud;
+ 		fsvq->fud = NULL;
++		spin_unlock(&virtio_fs_notify_lock);
++
++		if (fud)
++			fuse_dev_free(fud);
+ 	}
+ }
+ 
+@@ -807,6 +818,35 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
+ 	kfree(w);
+ }
+ 
++static void virtio_fs_end_reqs(struct virtio_fs_vq *fsvq, struct list_head *reqs)
++{
++	struct fuse_req *req;
++	struct fuse_req *next;
++
++	list_for_each_entry_safe(req, next, reqs, list) {
++		list_del_init(&req->list);
++
++		/* blocking async request completes in a worker context */
++		if (req->args->may_block) {
++			struct virtio_fs_req_work *w;
++
++			w = kzalloc_obj(*w, GFP_NOFS | __GFP_NOFAIL);
++			INIT_WORK(&w->done_work, virtio_fs_complete_req_work);
++			w->fsvq = fsvq;
++			w->req = req;
++			schedule_work(&w->done_work);
++		} else {
++			virtio_fs_request_complete(req, fsvq);
++		}
++	}
++
++	/* Try to push previously queued requests, as the queue might no longer be full */
++	spin_lock(&fsvq->lock);
++	if (!list_empty(&fsvq->queued_reqs))
++		schedule_work(&fsvq->dispatch_work);
++	spin_unlock(&fsvq->lock);
++}
++
+ static void virtio_fs_requests_done_work(struct work_struct *work)
+ {
+ 	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+@@ -814,7 +854,6 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+ 	struct fuse_pqueue *fpq = &fsvq->fud->pq;
+ 	struct virtqueue *vq = fsvq->vq;
+ 	struct fuse_req *req;
+-	struct fuse_req *next;
+ 	unsigned int len;
+ 	LIST_HEAD(reqs);
+ 
+@@ -831,29 +870,71 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+ 	} while (!virtqueue_enable_cb(vq));
+ 	spin_unlock(&fsvq->lock);
+ 
+-	/* End requests */
+-	list_for_each_entry_safe(req, next, &reqs, list) {
+-		list_del_init(&req->list);
++	virtio_fs_end_reqs(fsvq, &reqs);
++}
+ 
+-		/* blocking async request completes in a worker context */
+-		if (req->args->may_block) {
+-			struct virtio_fs_req_work *w;
++/* Ends the requests the device has completed, without touching the interrupt state. */
++static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
++{
++	struct fuse_pqueue *fpq = &fsvq->fud->pq;
++	struct fuse_req *req;
++	unsigned int len;
++	LIST_HEAD(reqs);
+ 
+-			w = kzalloc_obj(*w, GFP_NOFS | __GFP_NOFAIL);
+-			INIT_WORK(&w->done_work, virtio_fs_complete_req_work);
+-			w->fsvq = fsvq;
+-			w->req = req;
+-			schedule_work(&w->done_work);
+-		} else {
+-			virtio_fs_request_complete(req, fsvq);
+-		}
++	spin_lock(&fsvq->lock);
++	while ((req = virtqueue_get_buf(fsvq->vq, &len)) != NULL) {
++		spin_lock(&fpq->lock);
++		list_move_tail(&req->list, &reqs);
++		spin_unlock(&fpq->lock);
+ 	}
++	spin_unlock(&fsvq->lock);
++
++	virtio_fs_end_reqs(fsvq, &reqs);
++}
++
++static bool virtio_fs_should_poll(struct fuse_req *req)
++{
++	if (!READ_ONCE(poll_us) || test_bit(FR_BACKGROUND, &req->flags) ||
++	    !test_bit(FR_ISREPLY, &req->flags) || in_atomic() || irqs_disabled())
++		return false;
++
++	/* Data transfers and lock waits outlast a poll window. */
++	switch (req->in.h.opcode) {
++	case FUSE_READ:
++	case FUSE_WRITE:
++	case FUSE_FSYNC:
++	case FUSE_FSYNCDIR:
++	case FUSE_FLUSH:
++	case FUSE_SETLKW:
++	case FUSE_FALLOCATE:
++	case FUSE_COPY_FILE_RANGE:
++	case FUSE_COPY_FILE_RANGE_64:
++	case FUSE_SETUPMAPPING:
++	case FUSE_REMOVEMAPPING:
++		return false;
++	}
++	return true;
++}
++
++/*
++ * Waits for the reply of a synchronous request the caller holds a reference to, with the
++ * queue's interrupt off, and ends it here.
++ */
++static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
++{
++	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
+ 
+-	/* Try to push previously queued requests, as the queue might no longer be full */
+ 	spin_lock(&fsvq->lock);
+-	if (!list_empty(&fsvq->queued_reqs))
+-		schedule_work(&fsvq->dispatch_work);
++	virtqueue_disable_cb(fsvq->vq);
+ 	spin_unlock(&fsvq->lock);
++
++	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end) {
++		virtio_fs_end_used_reqs(fsvq);
++		cpu_relax();
++	}
++
++	/* Re-arms the interrupt and ends whatever completed meanwhile. */
++	virtio_fs_requests_done_work(&fsvq->done_work);
+ }
+ 
+ static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
+@@ -1476,6 +1557,7 @@ out:
+ 
+ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ {
++	bool poll;
+ 	unsigned int queue_id;
+ 	struct virtio_fs *fs;
+ 	struct virtio_fs_vq *fsvq;
+@@ -1495,6 +1577,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ 		 queue_id);
+ 
+ 	fsvq = &fs->vqs[queue_id];
++	/* Decided before queueing: a background request may be freed as soon as it is queued. */
++	poll = virtio_fs_should_poll(req);
+ 	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
+ 	if (ret < 0) {
+ 		if (ret == -ENOSPC) {
+@@ -1518,6 +1602,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ 		spin_unlock(&fsvq->lock);
+ 		return;
+ 	}
++
++	if (poll)
++		virtio_fs_poll_req(fsvq, req);
+ }
+ 
+ static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
+@@ -1788,6 +1875,106 @@ static void virtio_fs_sysfs_exit(void)
+ 	virtio_fs_kset = NULL;
+ }
+ 
++/*
++ * /dev/virtiofs-notify: a process the host talks to (over vsock) writes FUSE notifications for the
++ * mount with a given tag, one complete message per write. virtio-fs has no queue for messages from
++ * the device, so this is how they reach the FUSE connection.
++ */
++#define VIRTIOFS_NOTIFY_SET_TAG _IOW('v', 1, char[36])
++
++struct virtio_fs_notify_file {
++	char tag[37];
++};
++
++static int virtio_fs_notify_open(struct inode *inode, struct file *file)
++{
++	file->private_data = kzalloc(sizeof(struct virtio_fs_notify_file), GFP_KERNEL);
++	return file->private_data ? 0 : -ENOMEM;
++}
++
++static int virtio_fs_notify_release(struct inode *inode, struct file *file)
++{
++	kfree(file->private_data);
++	return 0;
++}
++
++static long virtio_fs_notify_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct virtio_fs_notify_file *nf = file->private_data;
++
++	if (cmd != VIRTIOFS_NOTIFY_SET_TAG)
++		return -ENOTTY;
++	if (copy_from_user(nf->tag, (void __user *)arg, sizeof(nf->tag) - 1))
++		return -EFAULT;
++	nf->tag[sizeof(nf->tag) - 1] = '\0';
++	return 0;
++}
++
++static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	struct virtio_fs_notify_file *nf = iocb->ki_filp->private_data;
++	size_t count = iov_iter_count(from);
++	struct fuse_out_header oh;
++	struct virtio_fs *fs;
++	struct fuse_conn *fc = NULL;
++	struct fuse_dev *fud;
++	struct file fake = {};
++	struct kiocb kiocb;
++	ssize_t ret;
++
++	if (count < sizeof(oh) || copy_from_iter(&oh, sizeof(oh), from) != sizeof(oh))
++		return -EINVAL;
++	iov_iter_revert(from, sizeof(oh));
++	if (oh.unique || oh.len != count ||
++	    (oh.error != FUSE_NOTIFY_INVAL_INODE && oh.error != FUSE_NOTIFY_INVAL_ENTRY &&
++	     oh.error != FUSE_NOTIFY_DELETE))
++		return -EINVAL;
++
++	fs = virtio_fs_find_instance(nf->tag);
++	if (!fs)
++		return -ENODEV;
++
++	/*
++	 * Unmount frees the mount's fuse_devs and with them their fuse_conn references, so take our
++	 * own reference while the lock keeps the request queue's fuse_dev alive. Its fc is NULL
++	 * between fuse_dev_alloc() and fuse_dev_install() in fill_super.
++	 */
++	spin_lock(&virtio_fs_notify_lock);
++	fud = fs->nvqs > VQ_REQUEST ? fs->vqs[VQ_REQUEST].fud : NULL;
++	if (fud && READ_ONCE(fud->fc))
++		fc = fuse_conn_get(fud->fc);
++	spin_unlock(&virtio_fs_notify_lock);
++	virtio_fs_put(fs);
++	if (!fc)
++		return -ENODEV;
++
++	/* A private fuse_dev on the connection, since fuse_dev_write() takes the fc from the file's. */
++	fud = fuse_dev_alloc_install(fc);
++	fuse_conn_put(fc);
++	if (!fud)
++		return -ENOMEM;
++	fake.private_data = fud;
++	init_sync_kiocb(&kiocb, &fake);
++	ret = fuse_dev_operations.write_iter(&kiocb, from);
++	fuse_dev_free(fud);
++	return ret;
++}
++
++static const struct file_operations virtio_fs_notify_fops = {
++	.owner = THIS_MODULE,
++	.open = virtio_fs_notify_open,
++	.release = virtio_fs_notify_release,
++	.unlocked_ioctl = virtio_fs_notify_ioctl,
++	.write_iter = virtio_fs_notify_write_iter,
++};
++
++static struct miscdevice virtio_fs_notify_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "virtiofs-notify",
++	.fops = &virtio_fs_notify_fops,
++	.mode = 0600,
++};
++
+ static int __init virtio_fs_init(void)
+ {
+ 	int ret;
+@@ -1804,6 +1991,12 @@ static int __init virtio_fs_init(void)
+ 	if (ret < 0)
+ 		goto unregister_virtio_driver;
+ 
++	ret = misc_register(&virtio_fs_notify_dev);
++	if (ret < 0) {
++		unregister_filesystem(&virtio_fs_type);
++		goto unregister_virtio_driver;
++	}
++
+ 	return 0;
+ 
+ unregister_virtio_driver:
+@@ -1816,6 +2009,7 @@ module_init(virtio_fs_init);
+ 
+ static void __exit virtio_fs_exit(void)
+ {
++	misc_deregister(&virtio_fs_notify_dev);
+ 	unregister_filesystem(&virtio_fs_type);
+ 	unregister_virtio_driver(&virtio_fs_driver);
+ 	virtio_fs_sysfs_exit();
