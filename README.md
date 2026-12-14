@@ -3,8 +3,8 @@
 The `virtiofs` module of Ubuntu's 7.0 kernel (`fs/fuse/virtio_fs.c` and the FUSE headers it needs, tag
 `Ubuntu-7.0.0-44.44` of the resolute kernel tree, GPL-2.0), plus a `poll_us` parameter: after a
 synchronous request is queued, the sender busy-waits up to `poll_us` microseconds for the reply and ends
-it itself, so the reply needs no interrupt, workqueue run and wakeup. Data transfers (READ, WRITE, FSYNC,
-...) and background requests are not polled.
+it itself, so the reply needs no interrupt, workqueue run and wakeup. FLUSH and WRITEs up to `poll_write_max`
+bytes (64 KiB) are polled too; READ, larger WRITEs, FSYNC, lock waits and background requests are not.
 
 The FUSE core is built into the Ubuntu kernel, so this only changes the transport module; the headers must
 match the running kernel exactly.
@@ -41,7 +41,24 @@ then write one complete FUSE notification (`fuse_out_header` with `unique` 0, `I
 `fuse_dev_operations.write_iter`, so fuse core stays untouched. `../notify-agent` forwards libkrun's
 notifications from vsock port 1030 to this device.
 
+Code 1000 is not FUSE: libkrun's report of a host change, which the module raises as inotify events, so
+watchers in the guest (inotifywait, node's `fs.watch`, chokidar) see edits on the host. After the header:
+`u64 parent`, `u64 child` (node ids, child 0 if the guest does not know it), `u32 mask` (`FS_MODIFY`,
+`FS_ATTRIB`, `FS_CREATE`, `FS_DELETE`, optionally `FS_ISDIR`), `u32 namelen`, then the name and a NUL; any
+other length, mask or a name with `/`, `.` or `..` fails with `EINVAL`. The events go to the parent
+directory with the name, MODIFY and ATTRIB also to the child (looked up by name if the guest has not
+cached it). A parent the guest has not cached has no watch, and the message does nothing. The child the
+preceding `INVAL_ENTRY` dropped from that name gets ATTRIB when the event names another inode, as a local
+unlink or rename over it would raise.
+
+Events are only as complete as FSEvents: a host rename arrives as DELETE of the old name and CREATE of the
+new one (no MOVED_FROM/MOVED_TO pair), several changes of a file within 20 ms arrive as one, and when
+FSEvents drops events (a flood on the host) libkrun drops every cache but raises no events, so a watcher
+misses those changes until the next one. Changes made in the guest raise their events locally and are not
+echoed by the host.
+
 A write takes its own reference on the FUSE connection while a lock keeps the mount's `fuse_dev` alive, and
 sends through a private `fuse_dev`, so it cannot race with an unmount; without a mount it fails with
-`ENODEV`. `tests/notify-unmount-stress.sh` hammers writes while unmounting and mounting the share in a loop
-(boot with `slub_debug=FZPU`).
+`ENODEV`. `tests/notify-unmount-stress.sh` hammers writes (INVAL_INODE, INVAL_ENTRY, code 1000) while
+unmounting and mounting the share in a loop (boot with `slub_debug=FZPU`). `tests/poll-flip-stress.sh` flips
+`poll_us` while stat, write and read loops run on the share.
