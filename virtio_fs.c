@@ -881,16 +881,21 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
 	virtio_fs_end_reqs(fsvq, &reqs);
 }
 
-/* Ends the requests the device has completed, without touching the interrupt state. */
-static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
+/*
+ * Ends the requests the device has completed, without touching the interrupt state. Returns false
+ * once the queue is stopped (remove, unmount).
+ */
+static bool virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
 {
 	struct fuse_pqueue *fpq = &fsvq->fud->pq;
 	struct fuse_req *req;
 	unsigned int len;
+	bool connected;
 	LIST_HEAD(reqs);
 
 	spin_lock(&fsvq->lock);
-	while ((req = virtqueue_get_buf(fsvq->vq, &len)) != NULL) {
+	connected = fsvq->connected;
+	while (connected && (req = virtqueue_get_buf(fsvq->vq, &len)) != NULL) {
 		spin_lock(&fpq->lock);
 		list_move_tail(&req->list, &reqs);
 		spin_unlock(&fpq->lock);
@@ -898,6 +903,7 @@ static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
 	spin_unlock(&fsvq->lock);
 
 	virtio_fs_end_reqs(fsvq, &reqs);
+	return connected;
 }
 
 static bool virtio_fs_should_poll(struct fuse_req *req)
@@ -936,7 +942,8 @@ static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
 	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
 
 	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end && !need_resched()) {
-		virtio_fs_end_used_reqs(fsvq);
+		if (!virtio_fs_end_used_reqs(fsvq))
+			break;
 		cpu_relax();
 	}
 
@@ -1592,7 +1599,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	 */
 	if (poll) {
 		spin_lock(&fsvq->lock);
-		virtqueue_disable_cb(fsvq->vq);
+		poll = fsvq->connected;
+		if (poll)
+			virtqueue_disable_cb(fsvq->vq);
 		spin_unlock(&fsvq->lock);
 	}
 	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
