@@ -21,6 +21,8 @@
 #include <linux/uio.h>
 #include <linux/miscdevice.h>
 #include <linux/sched/clock.h>
+#include <linux/fsnotify.h>
+#include <linux/namei.h>
 #include "fuse_i.h"
 #include "fuse_dev_i.h"
 
@@ -1911,6 +1913,11 @@ static void virtio_fs_sysfs_exit(void)
 
 struct virtio_fs_notify_file {
 	char tag[37];
+	/* The node the name of the last INVAL_ENTRY pointed to in the guest (0: none or not cached). */
+	u64 old_parent;
+	u64 old_child;
+	u32 old_namelen;
+	char old_name[NAME_MAX + 1];
 };
 
 static int virtio_fs_notify_open(struct inode *inode, struct file *file)
@@ -1937,6 +1944,171 @@ static long virtio_fs_notify_ioctl(struct file *file, unsigned int cmd, unsigned
 	return 0;
 }
 
+/*
+ * Not a FUSE code: libkrun's report of a host change in a directory, raised here as the inotify
+ * event the change would have raised in the guest. libkrun sends it after the change's
+ * invalidations, so a watcher that reacts by reading sees the new state.
+ */
+#define VIRTIOFS_NOTIFY_FSNOTIFY 1000
+#define VIRTIOFS_FSNOTIFY_EVENTS (FS_MODIFY | FS_ATTRIB | FS_CREATE | FS_DELETE)
+
+struct virtio_fs_notify_fsnotify_out {
+	uint64_t parent;
+	uint64_t child; /* 0: none */
+	uint32_t mask;  /* VIRTIOFS_FSNOTIFY_EVENTS, optionally FS_ISDIR */
+	uint32_t namelen;
+	/* followed by the name and a NUL */
+};
+
+static int virtio_fs_inode_eq(struct inode *inode, void *nodeid)
+{
+	return get_node_id(inode) == *(u64 *)nodeid;
+}
+
+/* fuse_ilookup(), which is not exported. The caller holds fc->killsb. */
+static struct inode *virtio_fs_ilookup(struct fuse_conn *fc, u64 nodeid)
+{
+	struct fuse_mount *fm;
+	struct inode *inode;
+
+	if (!nodeid)
+		return NULL;
+	list_for_each_entry(fm, &fc->mounts, fc_entry) {
+		if (!fm->sb)
+			continue;
+		inode = ilookup5(fm->sb, nodeid, virtio_fs_inode_eq, &nodeid);
+		if (inode)
+			return inode;
+	}
+	return NULL;
+}
+
+/*
+ * Notes which cached node an INVAL_ENTRY's name points to before it is dropped: once the host
+ * replaced or removed the file, nothing else can find it, but watchers on it want an event.
+ */
+static void virtio_fs_notify_note_entry(struct virtio_fs_notify_file *nf, struct fuse_conn *fc,
+					struct iov_iter *from, size_t count)
+{
+	struct fuse_notify_inval_entry_out out;
+	struct dentry *parent = NULL, *dentry;
+	struct inode *dir;
+	struct qstr name;
+
+	nf->old_child = 0;
+	iov_iter_advance(from, sizeof(struct fuse_out_header));
+	if (copy_from_iter(&out, sizeof(out), from) != sizeof(out) || !out.namelen ||
+	    out.namelen > NAME_MAX ||
+	    count != sizeof(struct fuse_out_header) + sizeof(out) + out.namelen + 1 ||
+	    copy_from_iter(nf->old_name, out.namelen, from) != out.namelen)
+		goto out;
+	nf->old_name[out.namelen] = '\0';
+	nf->old_parent = out.parent;
+	nf->old_namelen = out.namelen;
+
+	down_read(&fc->killsb);
+	dir = virtio_fs_ilookup(fc, out.parent);
+	if (dir)
+		parent = d_find_alias(dir);
+	if (parent) {
+		name = (struct qstr)QSTR_INIT(nf->old_name, out.namelen);
+		name.hash = full_name_hash(parent, name.name, name.len);
+		dentry = d_lookup(parent, &name);
+		if (dentry && d_really_is_positive(dentry))
+			nf->old_child = get_node_id(d_inode(dentry));
+		dput(dentry);
+		dput(parent);
+	}
+	iput(dir);
+	up_read(&fc->killsb);
+out:
+	iov_iter_revert(from, count - iov_iter_count(from));
+}
+
+/* A child by name, looked up through FUSE if the guest has not cached it. */
+static struct inode *virtio_fs_lookup_child(struct inode *dir, struct qstr *name)
+{
+	struct dentry *parent, *dentry;
+	struct inode *inode;
+
+	parent = d_find_alias(dir);
+	if (!parent)
+		return NULL;
+	dentry = lookup_noperm_positive_unlocked(name, parent);
+	dput(parent);
+	if (IS_ERR(dentry))
+		return NULL;
+	inode = igrab(d_inode(dentry));
+	dput(dentry);
+	return inode;
+}
+
+/*
+ * A directory nobody watches may not be cached; then nobody is told and nothing is done. A watched
+ * one is: its inotify mark holds the inode.
+ */
+static ssize_t virtio_fs_notify_fsnotify(struct virtio_fs_notify_file *nf, struct fuse_conn *fc,
+					 struct iov_iter *from, size_t count)
+{
+	static const u32 events[] = { FS_CREATE, FS_MODIFY, FS_ATTRIB, FS_DELETE };
+	struct virtio_fs_notify_fsnotify_out out;
+	char name[NAME_MAX + 1];
+	struct inode *dir, *child = NULL, *old = NULL;
+	struct qstr qname;
+	unsigned int i;
+	u64 old_child = nf->old_child;
+
+	nf->old_child = 0;
+	iov_iter_advance(from, sizeof(struct fuse_out_header));
+	if (count < sizeof(struct fuse_out_header) + sizeof(out) ||
+	    copy_from_iter(&out, sizeof(out), from) != sizeof(out))
+		return -EINVAL;
+	if (!out.namelen || out.namelen > NAME_MAX ||
+	    count != sizeof(struct fuse_out_header) + sizeof(out) + out.namelen + 1 ||
+	    (out.mask & ~(VIRTIOFS_FSNOTIFY_EVENTS | FS_ISDIR)) ||
+	    !(out.mask & VIRTIOFS_FSNOTIFY_EVENTS))
+		return -EINVAL;
+	if (copy_from_iter(name, out.namelen + 1, from) != out.namelen + 1 || name[out.namelen] ||
+	    strnlen(name, out.namelen) != out.namelen || memchr(name, '/', out.namelen) ||
+	    (name[0] == '.' && (out.namelen == 1 || (out.namelen == 2 && name[1] == '.'))))
+		return -EINVAL;
+	qname = (struct qstr)QSTR_INIT(name, out.namelen);
+
+	down_read(&fc->killsb);
+	dir = virtio_fs_ilookup(fc, out.parent);
+	if (dir && S_ISDIR(dir->i_mode)) {
+		child = virtio_fs_ilookup(fc, out.child);
+		if (!child && (out.mask & (FS_MODIFY | FS_ATTRIB)))
+			child = virtio_fs_lookup_child(dir, &qname);
+		for (i = 0; i < ARRAY_SIZE(events); i++) {
+			u32 mask = events[i] | (out.mask & FS_ISDIR);
+
+			if (!(out.mask & events[i]))
+				continue;
+			if (events[i] & ALL_FSNOTIFY_DIRENT_EVENTS)
+				fsnotify(mask, child ?: dir, FSNOTIFY_EVENT_INODE, dir, &qname, NULL, 0);
+			else if (child)
+				/*
+				 * As fsnotify_parent() does: inotify drops the name of a non-dirent
+				 * event on the directory itself, but not of one on its child.
+				 */
+				fsnotify(mask | FS_EVENT_ON_CHILD, child, FSNOTIFY_EVENT_INODE, dir,
+					 &qname, child, 0);
+		}
+		/* The file the name pointed to before, as a local unlink or rename over it reports. */
+		if (old_child && old_child != out.child && nf->old_parent == out.parent &&
+		    nf->old_namelen == out.namelen && !memcmp(nf->old_name, name, out.namelen))
+			old = virtio_fs_ilookup(fc, old_child);
+		if (old)
+			fsnotify_inode(old, FS_ATTRIB);
+	}
+	iput(old);
+	iput(child);
+	iput(dir);
+	up_read(&fc->killsb);
+	return count;
+}
+
 static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct virtio_fs_notify_file *nf = iocb->ki_filp->private_data;
@@ -1954,7 +2126,8 @@ static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *
 	iov_iter_revert(from, sizeof(oh));
 	if (oh.unique || oh.len != count ||
 	    (oh.error != FUSE_NOTIFY_INVAL_INODE && oh.error != FUSE_NOTIFY_INVAL_ENTRY &&
-	     oh.error != FUSE_NOTIFY_DELETE && oh.error != FUSE_NOTIFY_INC_EPOCH))
+	     oh.error != FUSE_NOTIFY_DELETE && oh.error != FUSE_NOTIFY_INC_EPOCH &&
+	     oh.error != VIRTIOFS_NOTIFY_FSNOTIFY))
 		return -EINVAL;
 
 	fs = virtio_fs_find_instance(nf->tag);
@@ -1974,6 +2147,14 @@ static ssize_t virtio_fs_notify_write_iter(struct kiocb *iocb, struct iov_iter *
 	virtio_fs_put(fs);
 	if (!fc)
 		return -ENODEV;
+
+	if (oh.error == VIRTIOFS_NOTIFY_FSNOTIFY) {
+		ret = virtio_fs_notify_fsnotify(nf, fc, from, count);
+		fuse_conn_put(fc);
+		return ret;
+	}
+	if (oh.error == FUSE_NOTIFY_INVAL_ENTRY)
+		virtio_fs_notify_note_entry(nf, fc, from, count);
 
 	/* A private fuse_dev on the connection, since fuse_dev_write() takes the fc from the file's. */
 	fud = fuse_dev_alloc_install(fc);
