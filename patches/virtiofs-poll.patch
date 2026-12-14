@@ -1,8 +1,8 @@
 diff --git a/virtio_fs.c b/virtio_fs.c
-index e33241e..685b822 100644
+index e33241e..f99643f 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
-@@ -19,9 +19,15 @@
+@@ -19,9 +19,19 @@
  #include <linux/highmem.h>
  #include <linux/cleanup.h>
  #include <linux/uio.h>
@@ -15,10 +15,14 @@ index e33241e..685b822 100644
 +module_param(poll_us, uint, 0644);
 +MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
 +
++static bool submounts;
++module_param(submounts, bool, 0644);
++MODULE_PARM_DESC(submounts, "Announce FUSE submounts at mount time; makes every close() wait for RELEASE (default off)");
++
  /* Used to help calculate the FUSE connection's max_pages limit for a request's
   * size. Parts of the struct fuse_req are sliced into scattergather lists in
   * addition to the pages used, so this can help account for that overhead.
-@@ -32,6 +38,8 @@
+@@ -32,6 +42,8 @@
   * mutual exclusion in device removal and mounting path
   */
  static DEFINE_MUTEX(virtio_fs_mutex);
@@ -27,7 +31,7 @@ index e33241e..685b822 100644
  static LIST_HEAD(virtio_fs_instances);
  
  /* The /sys/fs/virtio_fs/ kset */
-@@ -482,12 +490,15 @@ static void virtio_fs_free_devs(struct virtio_fs *fs)
+@@ -482,12 +494,15 @@ static void virtio_fs_free_devs(struct virtio_fs *fs)
  
  	for (i = 0; i < fs->nvqs; i++) {
  		struct virtio_fs_vq *fsvq = &fs->vqs[i];
@@ -47,7 +51,7 @@ index e33241e..685b822 100644
  	}
  }
  
-@@ -807,6 +818,35 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
+@@ -807,6 +822,35 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
  	kfree(w);
  }
  
@@ -83,7 +87,7 @@ index e33241e..685b822 100644
  static void virtio_fs_requests_done_work(struct work_struct *work)
  {
  	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
-@@ -814,7 +854,6 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+@@ -814,7 +858,6 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
  	struct fuse_pqueue *fpq = &fsvq->fud->pq;
  	struct virtqueue *vq = fsvq->vq;
  	struct fuse_req *req;
@@ -91,7 +95,7 @@ index e33241e..685b822 100644
  	unsigned int len;
  	LIST_HEAD(reqs);
  
-@@ -831,29 +870,71 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+@@ -831,29 +874,71 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
  	} while (!virtqueue_enable_cb(vq));
  	spin_unlock(&fsvq->lock);
  
@@ -180,7 +184,7 @@ index e33241e..685b822 100644
  }
  
  static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
-@@ -1476,6 +1557,7 @@ out:
+@@ -1476,6 +1561,7 @@ out:
  
  static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  {
@@ -188,7 +192,7 @@ index e33241e..685b822 100644
  	unsigned int queue_id;
  	struct virtio_fs *fs;
  	struct virtio_fs_vq *fsvq;
-@@ -1495,6 +1577,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+@@ -1495,6 +1581,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  		 queue_id);
  
  	fsvq = &fs->vqs[queue_id];
@@ -197,7 +201,7 @@ index e33241e..685b822 100644
  	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
  	if (ret < 0) {
  		if (ret == -ENOSPC) {
-@@ -1518,6 +1602,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+@@ -1518,6 +1606,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  		spin_unlock(&fsvq->lock);
  		return;
  	}
@@ -207,7 +211,16 @@ index e33241e..685b822 100644
  }
  
  static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
-@@ -1788,6 +1875,106 @@ static void virtio_fs_sysfs_exit(void)
+@@ -1697,7 +1788,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
+ 	fuse_conn_init(fc, fm, fsc->user_ns, &virtio_fs_fiq_ops, fs);
+ 	fc->release = fuse_free_conn;
+ 	fc->delete_stale = true;
+-	fc->auto_submounts = true;
++	fc->auto_submounts = submounts;
+ 	fc->sync_fs = true;
+ 	fc->use_pages_for_kvec_io = true;
+ 
+@@ -1788,6 +1879,106 @@ static void virtio_fs_sysfs_exit(void)
  	virtio_fs_kset = NULL;
  }
  
@@ -314,7 +327,7 @@ index e33241e..685b822 100644
  static int __init virtio_fs_init(void)
  {
  	int ret;
-@@ -1804,6 +1991,12 @@ static int __init virtio_fs_init(void)
+@@ -1804,6 +1995,12 @@ static int __init virtio_fs_init(void)
  	if (ret < 0)
  		goto unregister_virtio_driver;
  
@@ -327,7 +340,7 @@ index e33241e..685b822 100644
  	return 0;
  
  unregister_virtio_driver:
-@@ -1816,6 +2009,7 @@ module_init(virtio_fs_init);
+@@ -1816,6 +2013,7 @@ module_init(virtio_fs_init);
  
  static void __exit virtio_fs_exit(void)
  {

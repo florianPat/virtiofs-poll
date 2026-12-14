@@ -28,6 +28,10 @@ static unsigned int poll_us;
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
 
+static bool submounts;
+module_param(submounts, bool, 0644);
+MODULE_PARM_DESC(submounts, "Announce FUSE submounts at mount time; makes every close() wait for RELEASE (default off)");
+
 /* Used to help calculate the FUSE connection's max_pages limit for a request's
  * size. Parts of the struct fuse_req are sliced into scattergather lists in
  * addition to the pages used, so this can help account for that overhead.
@@ -1784,7 +1788,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
 	fuse_conn_init(fc, fm, fsc->user_ns, &virtio_fs_fiq_ops, fs);
 	fc->release = fuse_free_conn;
 	fc->delete_stale = true;
-	fc->auto_submounts = true;
+	fc->auto_submounts = submounts;
 	fc->sync_fs = true;
 	fc->use_pages_for_kvec_io = true;
 
