@@ -935,7 +935,7 @@ static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
 {
 	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
 
-	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end) {
+	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end && !need_resched()) {
 		virtio_fs_end_used_reqs(fsvq);
 		cpu_relax();
 	}
