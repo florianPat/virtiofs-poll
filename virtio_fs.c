@@ -28,6 +28,10 @@ static unsigned int poll_us;
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
 
+static unsigned int poll_write_max = 65536;
+module_param(poll_write_max, uint, 0644);
+MODULE_PARM_DESC(poll_write_max, "Also poll for the reply to WRITE requests up to this many bytes (0: never)");
+
 static bool submounts;
 module_param(submounts, bool, 0644);
 MODULE_PARM_DESC(submounts, "Announce FUSE submounts at mount time; makes every close() wait for RELEASE (default off)");
@@ -902,13 +906,16 @@ static bool virtio_fs_should_poll(struct fuse_req *req)
 	    !test_bit(FR_ISREPLY, &req->flags) || in_atomic() || irqs_disabled())
 		return false;
 
-	/* Data transfers and lock waits outlast a poll window. */
+	/* Large data transfers, syncs and lock waits outlast a poll window. */
 	switch (req->in.h.opcode) {
+	case FUSE_WRITE: {
+		const struct fuse_write_in *in = req->args->in_args[0].value;
+
+		return in->size <= READ_ONCE(poll_write_max);
+	}
 	case FUSE_READ:
-	case FUSE_WRITE:
 	case FUSE_FSYNC:
 	case FUSE_FSYNCDIR:
-	case FUSE_FLUSH:
 	case FUSE_SETLKW:
 	case FUSE_FALLOCATE:
 	case FUSE_COPY_FILE_RANGE:
