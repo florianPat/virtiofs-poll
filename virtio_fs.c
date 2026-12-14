@@ -929,15 +929,11 @@ static bool virtio_fs_should_poll(struct fuse_req *req)
 
 /*
  * Waits for the reply of a synchronous request the caller holds a reference to, with the
- * queue's interrupt off, and ends it here.
+ * queue's interrupt off (the caller turned it off before queueing), and ends it here.
  */
 static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
 {
 	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
-
-	spin_lock(&fsvq->lock);
-	virtqueue_disable_cb(fsvq->vq);
-	spin_unlock(&fsvq->lock);
 
 	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end) {
 		virtio_fs_end_used_reqs(fsvq);
@@ -1590,8 +1586,19 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	fsvq = &fs->vqs[queue_id];
 	/* Decided before queueing: a background request may be freed as soon as it is queued. */
 	poll = virtio_fs_should_poll(req);
+	/*
+	 * Before the kick: a device that serves the request during the notification itself
+	 * would otherwise raise an interrupt for a reply that the poll below picks up anyway.
+	 */
+	if (poll) {
+		spin_lock(&fsvq->lock);
+		virtqueue_disable_cb(fsvq->vq);
+		spin_unlock(&fsvq->lock);
+	}
 	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
 	if (ret < 0) {
+		if (poll)
+			virtio_fs_requests_done_work(&fsvq->done_work);
 		if (ret == -ENOSPC) {
 			/*
 			 * Virtqueue full. Retry submission from worker

@@ -1,5 +1,5 @@
 diff --git a/virtio_fs.c b/virtio_fs.c
-index e33241e..64ec649 100644
+index e33241e..fe33c15 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -19,9 +19,23 @@
@@ -99,26 +99,19 @@ index e33241e..64ec649 100644
  	unsigned int len;
  	LIST_HEAD(reqs);
  
-@@ -831,29 +878,74 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+@@ -831,29 +878,70 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
  	} while (!virtqueue_enable_cb(vq));
  	spin_unlock(&fsvq->lock);
  
 -	/* End requests */
 -	list_for_each_entry_safe(req, next, &reqs, list) {
 -		list_del_init(&req->list);
-+	virtio_fs_end_reqs(fsvq, &reqs);
-+}
- 
+-
 -		/* blocking async request completes in a worker context */
 -		if (req->args->may_block) {
 -			struct virtio_fs_req_work *w;
-+/* Ends the requests the device has completed, without touching the interrupt state. */
-+static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
-+{
-+	struct fuse_pqueue *fpq = &fsvq->fud->pq;
-+	struct fuse_req *req;
-+	unsigned int len;
-+	LIST_HEAD(reqs);
++	virtio_fs_end_reqs(fsvq, &reqs);
++}
  
 -			w = kzalloc_obj(*w, GFP_NOFS | __GFP_NOFAIL);
 -			INIT_WORK(&w->done_work, virtio_fs_complete_req_work);
@@ -128,13 +121,25 @@ index e33241e..64ec649 100644
 -		} else {
 -			virtio_fs_request_complete(req, fsvq);
 -		}
-+	spin_lock(&fsvq->lock);
+-	}
++/* Ends the requests the device has completed, without touching the interrupt state. */
++static void virtio_fs_end_used_reqs(struct virtio_fs_vq *fsvq)
++{
++	struct fuse_pqueue *fpq = &fsvq->fud->pq;
++	struct fuse_req *req;
++	unsigned int len;
++	LIST_HEAD(reqs);
+ 
+-	/* Try to push previously queued requests, as the queue might no longer be full */
+ 	spin_lock(&fsvq->lock);
+-	if (!list_empty(&fsvq->queued_reqs))
+-		schedule_work(&fsvq->dispatch_work);
 +	while ((req = virtqueue_get_buf(fsvq->vq, &len)) != NULL) {
 +		spin_lock(&fpq->lock);
 +		list_move_tail(&req->list, &reqs);
 +		spin_unlock(&fpq->lock);
- 	}
-+	spin_unlock(&fsvq->lock);
++	}
+ 	spin_unlock(&fsvq->lock);
 +
 +	virtio_fs_end_reqs(fsvq, &reqs);
 +}
@@ -168,18 +173,11 @@ index e33241e..64ec649 100644
 +
 +/*
 + * Waits for the reply of a synchronous request the caller holds a reference to, with the
-+ * queue's interrupt off, and ends it here.
++ * queue's interrupt off (the caller turned it off before queueing), and ends it here.
 + */
 +static void virtio_fs_poll_req(struct virtio_fs_vq *fsvq, struct fuse_req *req)
 +{
 +	u64 end = local_clock() + (u64)READ_ONCE(poll_us) * NSEC_PER_USEC;
- 
--	/* Try to push previously queued requests, as the queue might no longer be full */
- 	spin_lock(&fsvq->lock);
--	if (!list_empty(&fsvq->queued_reqs))
--		schedule_work(&fsvq->dispatch_work);
-+	virtqueue_disable_cb(fsvq->vq);
- 	spin_unlock(&fsvq->lock);
 +
 +	while (!test_bit(FR_FINISHED, &req->flags) && local_clock() < end) {
 +		virtio_fs_end_used_reqs(fsvq);
@@ -191,7 +189,7 @@ index e33241e..64ec649 100644
  }
  
  static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
-@@ -1476,6 +1568,7 @@ out:
+@@ -1476,6 +1564,7 @@ out:
  
  static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  {
@@ -199,16 +197,29 @@ index e33241e..64ec649 100644
  	unsigned int queue_id;
  	struct virtio_fs *fs;
  	struct virtio_fs_vq *fsvq;
-@@ -1495,6 +1588,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+@@ -1495,8 +1584,21 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  		 queue_id);
  
  	fsvq = &fs->vqs[queue_id];
 +	/* Decided before queueing: a background request may be freed as soon as it is queued. */
 +	poll = virtio_fs_should_poll(req);
++	/*
++	 * Before the kick: a device that serves the request during the notification itself
++	 * would otherwise raise an interrupt for a reply that the poll below picks up anyway.
++	 */
++	if (poll) {
++		spin_lock(&fsvq->lock);
++		virtqueue_disable_cb(fsvq->vq);
++		spin_unlock(&fsvq->lock);
++	}
  	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
  	if (ret < 0) {
++		if (poll)
++			virtio_fs_requests_done_work(&fsvq->done_work);
  		if (ret == -ENOSPC) {
-@@ -1518,6 +1613,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ 			/*
+ 			 * Virtqueue full. Retry submission from worker
+@@ -1518,6 +1620,9 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
  		spin_unlock(&fsvq->lock);
  		return;
  	}
@@ -218,7 +229,7 @@ index e33241e..64ec649 100644
  }
  
  static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
-@@ -1697,7 +1795,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
+@@ -1697,7 +1802,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
  	fuse_conn_init(fc, fm, fsc->user_ns, &virtio_fs_fiq_ops, fs);
  	fc->release = fuse_free_conn;
  	fc->delete_stale = true;
@@ -227,7 +238,7 @@ index e33241e..64ec649 100644
  	fc->sync_fs = true;
  	fc->use_pages_for_kvec_io = true;
  
-@@ -1788,6 +1886,106 @@ static void virtio_fs_sysfs_exit(void)
+@@ -1788,6 +1893,106 @@ static void virtio_fs_sysfs_exit(void)
  	virtio_fs_kset = NULL;
  }
  
@@ -334,7 +345,7 @@ index e33241e..64ec649 100644
  static int __init virtio_fs_init(void)
  {
  	int ret;
-@@ -1804,6 +2002,12 @@ static int __init virtio_fs_init(void)
+@@ -1804,6 +2009,12 @@ static int __init virtio_fs_init(void)
  	if (ret < 0)
  		goto unregister_virtio_driver;
  
@@ -347,7 +358,7 @@ index e33241e..64ec649 100644
  	return 0;
  
  unregister_virtio_driver:
-@@ -1816,6 +2020,7 @@ module_init(virtio_fs_init);
+@@ -1816,6 +2027,7 @@ module_init(virtio_fs_init);
  
  static void __exit virtio_fs_exit(void)
  {
