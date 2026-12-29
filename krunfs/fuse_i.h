@@ -14,6 +14,9 @@
 #endif
 
 #include "args.h"
+#include <linux/bitmap.h>
+#include <linux/ctype.h>
+#include <linux/hash.h>
 #include <linux/fuse.h>
 #include <linux/fs.h>
 #include <linux/mount.h>
@@ -114,6 +117,13 @@ struct fuse_backing {
 	struct rcu_head rcu;
 };
 
+#define KRUNFS_NAME_BITS 256
+
+/* Bits: 1 no GETATTR of a directory, 2 no LOOKUP before CREATE, 4 no GETXATTR on a new file,
+ * 8 mkdir of an existing directory, 16 missing names in a complete directory,
+ * 64 no wakeup of the host for FORGET */
+extern unsigned int krunfs_fast;
+
 /** FUSE inode */
 struct fuse_inode {
 	/** Inode data */
@@ -198,6 +208,18 @@ struct fuse_inode {
 	};
 
 	/** Miscellaneous bits describing inode state */
+	/*
+	 * Epoch + 1 while every name in this directory has a dentry, else 0. Set when this guest made
+	 * the directory; cleared by a host change, a failed create or a dropped dentry.
+	 */
+	int complete;
+
+	/*
+	 * Case-folded hashes of the names created in a "complete" directory: the host may ignore
+	 * case, so a missing name is only certain if no name with the same hash exists.
+	 */
+	DECLARE_BITMAP(names, KRUNFS_NAME_BITS);
+
 	unsigned long state;
 
 	/** Lock for serializing lookup and readdir for back compatibility*/
@@ -1007,6 +1029,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
 	return container_of(inode, struct fuse_inode, inode);
 }
 
+/* Bit of a name in fuse_inode.names; negative if folding its case takes more than ASCII rules. */
+static inline int krunfs_name_bit(const struct qstr *name)
+{
+	u32 hash = 2166136261u;
+	unsigned int i;
+
+	for (i = 0; i < name->len; i++) {
+		if (!isascii(name->name[i]))
+			return -1;
+		hash = (hash ^ tolower(name->name[i])) * 16777619;
+	}
+	return hash_32(hash, ilog2(KRUNFS_NAME_BITS));
+}
+
+static inline void krunfs_dir_add_name(struct inode *dir, const struct qstr *name)
+{
+	struct fuse_inode *fi = get_fuse_inode(dir);
+	int bit;
+
+	if (!READ_ONCE(fi->complete))
+		return;
+	bit = krunfs_name_bit(name);
+	if (bit < 0)
+		WRITE_ONCE(fi->complete, 0);
+	else
+		set_bit(bit, fi->names);
+}
+
+static inline bool krunfs_name_missing(struct inode *dir, const struct qstr *name, int epoch)
+{
+	struct fuse_inode *fi = get_fuse_inode(dir);
+	int bit;
+
+	if (READ_ONCE(fi->complete) != epoch + 1)
+		return false;
+	bit = krunfs_name_bit(name);
+	return bit >= 0 && !test_bit(bit, fi->names);
+}
+
+static inline void krunfs_dir_incomplete(struct inode *dir)
+{
+	if (READ_ONCE(get_fuse_inode(dir)->complete))
+		WRITE_ONCE(get_fuse_inode(dir)->complete, 0);
+}
+
+/* A created file: its dentry may come without a lookup before it (fast & 2). */
+static inline void krunfs_instantiate(struct dentry *entry, struct inode *inode)
+{
+	if (krunfs_fast & 4)
+		inode_set_flags(inode, S_NOSEC, S_NOSEC);
+	krunfs_dir_add_name(d_inode(entry->d_parent), &entry->d_name);
+	if (d_in_lookup(entry))
+		d_add(entry, inode);
+	else
+		d_instantiate(entry, inode);
+}
+/* Not at the call in dir.c: the lines around it differ between Ubuntu's 7.0 kernels, so a patch would not apply. */
+#define d_instantiate krunfs_instantiate
+
 static inline u64 get_node_id(struct inode *inode)
 {
 	return get_fuse_inode(inode)->nodeid;
@@ -1194,6 +1275,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
  * Initialize the client device
  */
 int fuse_dev_init(void);
+int krunfs_core_init(void);
+void krunfs_core_exit(void);
 
 /**
  * Cleanup the client device

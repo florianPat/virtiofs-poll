@@ -13,9 +13,27 @@ Install in the guest with DKMS (needs `dkms` and `linux-headers-$(uname -r)`), t
 `virtiofs`:
 
     sudo mkdir -p /usr/src/virtiofs-poll-1
-    sudo cp -r Kbuild Makefile dkms.conf prepare-source.sh *.c *.h patches /usr/src/virtiofs-poll-1/
+    sudo cp -r Kbuild Makefile dkms.conf prepare-source.sh *.c *.h krunfs patches /usr/src/virtiofs-poll-1/
     sudo dkms install virtiofs-poll/1
     echo 'options virtiofs poll_us=50' | sudo tee /etc/modprobe.d/virtiofs-poll.conf
+
+## krunfs
+
+`krunfs/` is a patched copy of the whole FUSE file system for this mount, so that it asks the Mac less often. It
+replaces the `virtiofs` module; the `fuse` built into the kernel stays untouched for everything else. The build takes
+it where it can and otherwise the transport above alone.
+
+`/sys/module/virtiofs/parameters/fast` is a bit mask, default 95; 0 is the unchanged behaviour:
+
+| Bit | Saves | Note |
+|---|---|---|
+| 1 | GETATTR of the directory before a create | a chmod or chown on the Mac still counts |
+| 2 | LOOKUP before CREATE | |
+| 4 | GETXATTR before the first write to a new file | |
+| 8 | LOOKUP for mkdir of a directory that is known to exist | a name the Mac just deleted is noticed after about 20 ms |
+| 16 | LOOKUP of missing names in a directory this guest made | names that may differ only in case still go to the Mac |
+| 64 | waking the host for FORGET | sent with the next request, or after 4 ms |
+
 
 ### Kernel updates
 
@@ -24,11 +42,15 @@ DKMS builds the module for every kernel apt installs. The private FUSE headers m
 applies `patches/virtiofs-poll.patch`. If the kernel is not a 7.0 Ubuntu kernel, the download fails or the
 patch does not apply, the build fails and the stock `virtiofs` module is used after the reboot: the share
 still works, but without polling, and without `/dev/virtiofs-notify` the notify agent cannot connect, so
-libkrun keeps the short cache timeouts. Nothing pins the kernel.
+libkrun keeps the short cache timeouts. If only `patches/krunfs.patch` does not apply or compile, the module is built
+without krunfs. Nothing pins the kernel.
 
 After changing the sources, regenerate the patch against the import:
 
     git diff 77929e5 HEAD -- virtio_fs.c fuse_i.h fuse_dev_i.h args.h > patches/virtiofs-poll.patch
+    git diff --relative=krunfs 32df7a8 -- krunfs > patches/krunfs.patch
+
+A change to `virtio_fs.c` has to be made in `krunfs/virtio_fs.c` too.
 
 `/sys/module/virtiofs/parameters/poll_us` can be changed at run time.
 

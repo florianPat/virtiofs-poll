@@ -28,9 +28,6 @@
 #include <linux/pid_namespace.h>
 #include <uapi/linux/magic.h>
 
-MODULE_AUTHOR("Miklos Szeredi <miklos@szeredi.hu>");
-MODULE_DESCRIPTION("Filesystem in Userspace");
-MODULE_LICENSE("GPL");
 
 static struct kmem_cache *fuse_inode_cachep;
 struct list_head fuse_conn_list;
@@ -570,6 +567,8 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	spin_unlock(&fi->lock);
 
+	if (S_ISDIR(inode->i_mode))
+		krunfs_dir_incomplete(inode);
 	fuse_invalidate_attr(inode);
 	forget_all_cached_acls(inode);
 	if (offset >= 0) {
@@ -1008,7 +1007,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
 	list_add(&fm->fc_entry, &fc->mounts);
 	fm->fc = fc;
 }
-EXPORT_SYMBOL_GPL(fuse_conn_init);
 
 static void delayed_release(struct rcu_head *p)
 {
@@ -1045,14 +1043,12 @@ void fuse_conn_put(struct fuse_conn *fc)
 		fuse_backing_files_free(fc);
 	call_rcu(&fc->rcu, delayed_release);
 }
-EXPORT_SYMBOL_GPL(fuse_conn_put);
 
 struct fuse_conn *fuse_conn_get(struct fuse_conn *fc)
 {
 	refcount_inc(&fc->count);
 	return fc;
 }
-EXPORT_SYMBOL_GPL(fuse_conn_get);
 
 static struct inode *fuse_get_root_inode(struct super_block *sb, unsigned int mode)
 {
@@ -1565,14 +1561,12 @@ int fuse_send_init(struct fuse_mount *fm)
 		return -ENOTCONN;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(fuse_send_init);
 
 void fuse_free_conn(struct fuse_conn *fc)
 {
 	WARN_ON(!list_empty(&fc->devices));
 	kfree(fc);
 }
-EXPORT_SYMBOL_GPL(fuse_free_conn);
 
 static int fuse_bdi_init(struct fuse_conn *fc, struct super_block *sb)
 {
@@ -1632,7 +1626,6 @@ struct fuse_dev *fuse_dev_alloc(void)
 
 	return fud;
 }
-EXPORT_SYMBOL_GPL(fuse_dev_alloc);
 
 void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
 {
@@ -1641,7 +1634,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
 	list_add_tail(&fud->entry, &fc->devices);
 	spin_unlock(&fc->lock);
 }
-EXPORT_SYMBOL_GPL(fuse_dev_install);
 
 struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
 {
@@ -1654,7 +1646,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
 	fuse_dev_install(fud, fc);
 	return fud;
 }
-EXPORT_SYMBOL_GPL(fuse_dev_alloc_install);
 
 void fuse_dev_free(struct fuse_dev *fud)
 {
@@ -1670,7 +1661,6 @@ void fuse_dev_free(struct fuse_dev *fud)
 	kfree(fud->pq.processing);
 	kfree(fud);
 }
-EXPORT_SYMBOL_GPL(fuse_dev_free);
 
 static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
 				      const struct fuse_inode *fi)
@@ -1820,7 +1810,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
 	fsc->ops = &fuse_context_submount_ops;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(fuse_init_fs_context_submount);
 
 int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
 {
@@ -1927,7 +1916,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
  err:
 	return err;
 }
-EXPORT_SYMBOL_GPL(fuse_fill_super_common);
 
 static int fuse_fill_super(struct super_block *sb, struct fs_context *fsc)
 {
@@ -2082,7 +2070,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
 
 	return last;
 }
-EXPORT_SYMBOL_GPL(fuse_mount_remove);
 
 void fuse_conn_destroy(struct fuse_mount *fm)
 {
@@ -2101,7 +2088,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
 		mutex_unlock(&fuse_mutex);
 	}
 }
-EXPORT_SYMBOL_GPL(fuse_conn_destroy);
 
 static void fuse_sb_destroy(struct super_block *sb)
 {
@@ -2120,7 +2106,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
 	fuse_conn_put(fm->fc);
 	kfree_rcu(fm, rcu);
 }
-EXPORT_SYMBOL(fuse_mount_destroy);
 
 static void fuse_kill_sb_anon(struct super_block *sb)
 {
@@ -2137,7 +2122,6 @@ static struct file_system_type fuse_fs_type = {
 	.parameters	= fuse_fs_parameters,
 	.kill_sb	= fuse_kill_sb_anon,
 };
-MODULE_ALIAS_FS("fuse");
 
 #ifdef CONFIG_BLOCK
 static void fuse_kill_sb_blk(struct super_block *sb)
@@ -2155,7 +2139,6 @@ static struct file_system_type fuseblk_fs_type = {
 	.kill_sb	= fuse_kill_sb_blk,
 	.fs_flags	= FS_REQUIRES_DEV | FS_HAS_SUBTYPE | FS_ALLOW_IDMAP,
 };
-MODULE_ALIAS_FS("fuseblk");
 
 static inline int register_fuseblk(void)
 {
@@ -2264,57 +2247,30 @@ static void fuse_sysfs_cleanup(void)
 	kobject_put(fuse_kobj);
 }
 
-static int __init fuse_init(void)
+int __init krunfs_core_init(void)
 {
-	int res;
-
-	pr_info("init (API version %i.%i)\n",
-		FUSE_KERNEL_VERSION, FUSE_KERNEL_MINOR_VERSION);
+	int err;
 
 	INIT_LIST_HEAD(&fuse_conn_list);
-	res = fuse_fs_init();
-	if (res)
-		goto err;
-
-	res = fuse_dev_init();
-	if (res)
-		goto err_fs_cleanup;
-
-	res = fuse_sysfs_init();
-	if (res)
-		goto err_dev_cleanup;
-
-	res = fuse_ctl_init();
-	if (res)
-		goto err_sysfs_cleanup;
-
+	fuse_inode_cachep = kmem_cache_create("krunfs_inode", sizeof(struct fuse_inode), 0,
+			SLAB_HWCACHE_ALIGN|SLAB_ACCOUNT|SLAB_RECLAIM_ACCOUNT, fuse_inode_init_once);
+	if (!fuse_inode_cachep)
+		return -ENOMEM;
+	err = fuse_dev_init();
+	if (err) {
+		kmem_cache_destroy(fuse_inode_cachep);
+		return err;
+	}
 	fuse_dentry_tree_init();
-
 	sanitize_global_limit(&max_user_bgreq);
 	sanitize_global_limit(&max_user_congthresh);
-
 	return 0;
-
- err_sysfs_cleanup:
-	fuse_sysfs_cleanup();
- err_dev_cleanup:
-	fuse_dev_cleanup();
- err_fs_cleanup:
-	fuse_fs_cleanup();
- err:
-	return res;
 }
 
-static void __exit fuse_exit(void)
+void krunfs_core_exit(void)
 {
-	pr_debug("exit\n");
-
 	fuse_dentry_tree_cleanup();
-	fuse_ctl_cleanup();
-	fuse_sysfs_cleanup();
-	fuse_fs_cleanup();
+	rcu_barrier();
+	kmem_cache_destroy(fuse_inode_cachep);
 	fuse_dev_cleanup();
 }
-
-module_init(fuse_init);
-module_exit(fuse_exit);

@@ -1351,4 +1351,3 @@ void fuse_dax_cancel_work(struct fuse_conn *fc)
 		cancel_delayed_work_sync(&fcd->free_work);
 
 }
-EXPORT_SYMBOL_GPL(fuse_dax_cancel_work);

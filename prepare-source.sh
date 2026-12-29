@@ -15,8 +15,21 @@ case $version in
   7.0.0-*) tree=resolute ;;
   *) echo "virtiofs-poll: no source tree known for kernel $1 ($version)" >&2; exit 1 ;;
 esac
-for f in $FILES; do
-  curl -fsS -o "$f" \
-    "https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/$tree/plain/fs/fuse/$f?h=Ubuntu-$version"
-done
+fetch() { # <file> <destination>
+  curl -fsS -o "$2" \
+    "https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/$tree/plain/fs/fuse/$1?h=Ubuntu-$version"
+}
+for f in $FILES; do fetch "$f" "$f"; done
 patch -p1 --forward < patches/virtiofs-poll.patch
+
+krunfs() {
+  for f in krunfs/*.c krunfs/*.h; do
+    f=${f#krunfs/}
+    case " $FILES " in
+      *" $f "*) cp "$f" krunfs/ ;;
+      *) fetch "$f" "krunfs/$f" ;;
+    esac || return 1
+  done
+  patch -d krunfs -p1 --forward < patches/krunfs.patch
+}
+krunfs || { echo "virtiofs-poll: krunfs does not fit kernel $1, building without it" >&2; rm -rf krunfs; }

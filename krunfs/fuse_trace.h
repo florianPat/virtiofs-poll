@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #undef TRACE_SYSTEM
-#define TRACE_SYSTEM fuse
+#define TRACE_SYSTEM krunfs
 
 #if !defined(_TRACE_FUSE_H) || defined(TRACE_HEADER_MULTI_READ)
 #define _TRACE_FUSE_H

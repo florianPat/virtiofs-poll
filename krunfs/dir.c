@@ -325,7 +325,10 @@ void fuse_invalidate_attr(struct inode *inode)
 
 static void fuse_dir_changed(struct inode *dir)
 {
-	fuse_invalidate_attr(dir);
+	/* Adding or removing a name leaves the directory's owner and mode alone. */
+	u32 same = krunfs_fast & 1 ? STATX_MODE | STATX_UID | STATX_GID : 0;
+
+	fuse_invalidate_attr_mask(dir, STATX_BASIC_STATS & ~same);
 	inode_maybe_inc_iversion(dir, false);
 }
 
@@ -407,7 +410,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
 	if (inode && fuse_is_bad(inode))
 		goto invalid;
 	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
-		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
+		 (flags & (LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
+		 ((flags & LOOKUP_EXCL) && !(inode && (krunfs_fast & 8)))) {
 		struct fuse_entry_out outarg;
 		FUSE_ARGS(args);
 		struct fuse_forget_link *forget;
@@ -537,7 +541,14 @@ static struct vfsmount *fuse_dentry_automount(struct path *path)
 	return mnt;
 }
 
+static void fuse_dentry_prune(struct dentry *entry)
+{
+	if (!IS_ROOT(entry) && d_really_is_positive(entry))
+		krunfs_dir_incomplete(d_inode(entry->d_parent));
+}
+
 const struct dentry_operations fuse_dentry_operations = {
+	.d_prune	= fuse_dentry_prune,
 	.d_revalidate	= fuse_dentry_revalidate,
 	.d_delete	= fuse_dentry_delete,
 	.d_init		= fuse_dentry_init,
@@ -630,6 +641,14 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
 
 	fc = get_fuse_conn_super(dir->i_sb);
 	epoch = atomic_read(&fc->epoch);
+
+	if ((krunfs_fast & 16) && krunfs_name_missing(dir, &entry->d_name, epoch)) {
+		/* Set before the dentry is visible, or a racing lookup invalidates it */
+		fuse_dentry_set_epoch(entry, epoch);
+		fuse_invalidate_entry_cache(entry);
+		newent = d_splice_alias(NULL, entry);
+		return newent;
+	}
 
 	locked = fuse_lock_inode(dir);
 	err = fuse_lookup_name(dir->i_sb, get_node_id(dir), &entry->d_name,
@@ -930,6 +949,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
 	return err;
 
 out_free_ff:
+	krunfs_dir_incomplete(dir);
 	fuse_file_free(ff);
 out_put_forget_req:
 	kfree(forget);
@@ -949,6 +969,17 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
 
 	if (fuse_is_bad(dir))
 		return -EIO;
+
+	/* An exclusive create needs no lookup first; an existing file ends up below. */
+	if ((krunfs_fast & 2) && d_in_lookup(entry) && (flags & O_CREAT) && !fc->no_create) {
+		file->f_mode |= FMODE_CREATED;
+		err = fuse_create_open(idmap, dir, entry, file, flags | O_EXCL, mode, FUSE_CREATE);
+		if (err != -EEXIST && err != -ENOSYS)
+			return err;
+		file->f_mode &= ~FMODE_CREATED;
+		if (err == -ENOSYS)
+			fc->no_create = 1;
+	}
 
 	if (d_in_lookup(entry)) {
 		struct dentry *res = fuse_lookup(dir, entry, 0);
@@ -1034,6 +1065,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
 	}
 	kfree(forget);
 
+	if (args->opcode == FUSE_MKDIR)
+		WRITE_ONCE(get_fuse_inode(inode)->complete, epoch + 1);
 	d_drop(entry);
 	d = d_splice_alias(inode, entry);
 	if (IS_ERR(d))
@@ -1046,10 +1079,12 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
 		fuse_dentry_set_epoch(entry, epoch);
 		fuse_change_entry_timeout(entry, &outarg);
 	}
+	krunfs_dir_add_name(dir, &entry->d_name);
 	fuse_dir_changed(dir);
 	return d;
 
  out_put_forget_req:
+	krunfs_dir_incomplete(dir);
 	if (err == -EEXIST)
 		fuse_invalidate_entry(entry);
 	kfree(forget);
@@ -1280,6 +1315,9 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
 		if (flags & RENAME_EXCHANGE)
 			fuse_update_ctime(d_inode(newent));
 
+		krunfs_dir_add_name(newdir, &newent->d_name);
+		if (flags & RENAME_EXCHANGE)
+			krunfs_dir_add_name(olddir, &oldent->d_name);
 		fuse_dir_changed(olddir);
 		if (olddir != newdir)
 			fuse_dir_changed(newdir);
@@ -1607,6 +1645,7 @@ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
 	inode_lock_nested(parent, I_MUTEX_PARENT);
 	if (!S_ISDIR(parent->i_mode))
 		goto unlock;
+	krunfs_dir_incomplete(parent);
 
 	err = -ENOENT;
 	dir = d_find_alias(parent);

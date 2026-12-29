@@ -27,6 +27,8 @@
 #include "fuse_dev_i.h"
 
 static unsigned int poll_us;
+unsigned int krunfs_fast = 95;
+module_param_named(fast, krunfs_fast, uint, 0644);
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
 
@@ -70,6 +72,7 @@ struct virtio_fs_vq {
 	struct list_head queued_reqs;
 	struct list_head end_reqs;	/* End these requests */
 	struct work_struct dispatch_work;
+	struct delayed_work kick_work;	/* Kicks for requests nobody waits for */
 	struct fuse_dev *fud;
 	bool connected;
 	long in_flight;
@@ -311,8 +314,32 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
 	virtio_fs_put(vfs);
 }
 
+static void virtio_fs_kick_work(struct work_struct *work)
+{
+	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+						 kick_work.work);
+	bool notify;
+
+	spin_lock(&fsvq->lock);
+	notify = fsvq->connected && virtqueue_kick_prepare(fsvq->vq);
+	spin_unlock(&fsvq->lock);
+	if (notify)
+		virtqueue_notify(fsvq->vq);
+}
+
+/*
+ * Nobody waits for the reply to this request: leave the kick to the next
+ * request on the queue, or to a timer if none follows.
+ */
+static void virtio_fs_kick_later(struct virtio_fs_vq *fsvq)
+{
+	if (!delayed_work_pending(&fsvq->kick_work))
+		schedule_delayed_work(&fsvq->kick_work, msecs_to_jiffies(4));
+}
+
 static void virtio_fs_drain_queue(struct virtio_fs_vq *fsvq)
 {
+	flush_delayed_work(&fsvq->kick_work);
 	WARN_ON(fsvq->in_flight < 0);
 
 	/* Wait for in flight requests to finish.*/
@@ -642,7 +669,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
 	struct scatterlist sg;
 	struct virtqueue *vq;
 	int ret = 0;
-	bool notify;
+	bool notify, lazy;
 	struct virtio_fs_forget_req *req = &forget->req;
 
 	spin_lock(&fsvq->lock);
@@ -679,7 +706,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
 
 	if (!in_flight)
 		inc_in_flight_req(fsvq);
-	notify = virtqueue_kick_prepare(vq);
+	lazy = krunfs_fast & 64;
+	notify = !lazy && virtqueue_kick_prepare(vq);
+	if (lazy)
+		virtio_fs_kick_later(fsvq);
 	spin_unlock(&fsvq->lock);
 
 	if (notify)
@@ -1010,6 +1040,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
 	INIT_LIST_HEAD(&fsvq->end_reqs);
 	init_completion(&fsvq->in_flight_zero);
 
+	INIT_DELAYED_WORK(&fsvq->kick_work, virtio_fs_kick_work);
 	if (vq_type == VQ_REQUEST) {
 		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
 		INIT_WORK(&fsvq->dispatch_work,
@@ -2187,9 +2218,15 @@ static int __init virtio_fs_init(void)
 {
 	int ret;
 
-	ret = virtio_fs_sysfs_init();
+	ret = krunfs_core_init();
 	if (ret < 0)
 		return ret;
+
+	ret = virtio_fs_sysfs_init();
+	if (ret < 0) {
+		krunfs_core_exit();
+		return ret;
+	}
 
 	ret = register_virtio_driver(&virtio_fs_driver);
 	if (ret < 0)
@@ -2211,6 +2248,7 @@ unregister_virtio_driver:
 	unregister_virtio_driver(&virtio_fs_driver);
 sysfs_exit:
 	virtio_fs_sysfs_exit();
+	krunfs_core_exit();
 	return ret;
 }
 module_init(virtio_fs_init);
@@ -2221,6 +2259,7 @@ static void __exit virtio_fs_exit(void)
 	unregister_filesystem(&virtio_fs_type);
 	unregister_virtio_driver(&virtio_fs_driver);
 	virtio_fs_sysfs_exit();
+	krunfs_core_exit();
 }
 module_exit(virtio_fs_exit);
 

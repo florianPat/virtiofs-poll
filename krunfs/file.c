@@ -191,7 +191,6 @@ int fuse_do_open(struct fuse_mount *fm, u64 nodeid, struct file *file,
 
 	return PTR_ERR_OR_ZERO(ff);
 }
-EXPORT_SYMBOL_GPL(fuse_do_open);
 
 static void fuse_link_write_file(struct file *file)
 {
@@ -413,7 +412,6 @@ void fuse_sync_release(struct fuse_inode *fi, struct fuse_file *ff,
 	fuse_prepare_release(fi, ff, flags, FUSE_RELEASE, true);
 	fuse_file_put(ff, true);
 }
-EXPORT_SYMBOL_GPL(fuse_sync_release);
 
 /*
  * Scramble the ID space with XTEA, so that the value of the files_struct
@@ -1752,7 +1750,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
 
 	return res > 0 ? res : err;
 }
-EXPORT_SYMBOL_GPL(fuse_direct_io);
 
 static ssize_t __fuse_direct_read(struct fuse_io_priv *io,
 				  struct iov_iter *iter,
@@ -2774,7 +2771,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
 	}
 	return EPOLLERR;
 }
-EXPORT_SYMBOL_GPL(fuse_file_poll);
 
 /*
  * This is called from fuse_handle_notify() on FUSE_NOTIFY_POLL and

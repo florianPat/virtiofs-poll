@@ -27,8 +27,6 @@
 
 #include "fuse_trace.h"
 
-MODULE_ALIAS_MISCDEV(FUSE_MINOR);
-MODULE_ALIAS("devname:fuse");
 
 static struct kmem_cache *fuse_req_cachep;
 
@@ -300,7 +298,6 @@ unsigned int fuse_len_args(unsigned int numargs, struct fuse_arg *args)
 
 	return nbytes;
 }
-EXPORT_SYMBOL_GPL(fuse_len_args);
 
 static u64 fuse_get_unique_locked(struct fuse_iqueue *fiq)
 {
@@ -318,13 +315,11 @@ u64 fuse_get_unique(struct fuse_iqueue *fiq)
 
 	return ret;
 }
-EXPORT_SYMBOL_GPL(fuse_get_unique);
 
 unsigned int fuse_req_hash(u64 unique)
 {
 	return hash_long(unique & ~FUSE_INT_REQ_BIT, FUSE_PQ_HASH_BITS);
 }
-EXPORT_SYMBOL_GPL(fuse_req_hash);
 
 /*
  * A new request is available, wake fiq->waitq
@@ -392,7 +387,6 @@ inline void fuse_request_assign_unique(struct fuse_iqueue *fiq,
 	/* tracepoint captures in.h.unique and in.h.len */
 	trace_fuse_request_send(req);
 }
-EXPORT_SYMBOL_GPL(fuse_request_assign_unique);
 
 static void fuse_dev_queue_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 {
@@ -414,7 +408,6 @@ const struct fuse_iqueue_ops fuse_dev_fiq_ops = {
 	.send_interrupt	= fuse_dev_queue_interrupt,
 	.send_req	= fuse_dev_queue_req,
 };
-EXPORT_SYMBOL_GPL(fuse_dev_fiq_ops);
 
 static void fuse_send_one(struct fuse_iqueue *fiq, struct fuse_req *req)
 {
@@ -518,7 +511,6 @@ void fuse_request_end(struct fuse_req *req)
 put_request:
 	fuse_put_request(req);
 }
-EXPORT_SYMBOL_GPL(fuse_request_end);
 
 static int queue_interrupt(struct fuse_req *req)
 {
@@ -795,7 +787,6 @@ int fuse_simple_background(struct fuse_mount *fm, struct fuse_args *args,
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(fuse_simple_background);
 
 static int fuse_simple_notify_reply(struct fuse_mount *fm,
 				    struct fuse_args *args, u64 unique)
@@ -2549,7 +2540,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
 		spin_unlock(&fc->lock);
 	}
 }
-EXPORT_SYMBOL_GPL(fuse_abort_conn);
 
 void fuse_wait_aborted(struct fuse_conn *fc)
 {
@@ -2587,7 +2577,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
 	}
 	return 0;
 }
-EXPORT_SYMBOL_GPL(fuse_dev_release);
 
 static int fuse_dev_fasync(int fd, struct file *file, int on)
 {
@@ -2745,7 +2734,6 @@ const struct file_operations fuse_dev_operations = {
 	.show_fdinfo	= fuse_dev_show_fdinfo,
 #endif
 };
-EXPORT_SYMBOL_GPL(fuse_dev_operations);
 
 static struct miscdevice fuse_miscdevice = {
 	.minor = FUSE_MINOR,
@@ -2762,20 +2750,12 @@ int __init fuse_dev_init(void)
 	if (!fuse_req_cachep)
 		goto out;
 
-	err = misc_register(&fuse_miscdevice);
-	if (err)
-		goto out_cache_clean;
-
 	return 0;
-
- out_cache_clean:
-	kmem_cache_destroy(fuse_req_cachep);
  out:
 	return err;
 }
 
 void fuse_dev_cleanup(void)
 {
-	misc_deregister(&fuse_miscdevice);
 	kmem_cache_destroy(fuse_req_cachep);
 }

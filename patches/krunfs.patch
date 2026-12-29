@@ -1,0 +1,775 @@
+diff --git a/control.c b/control.c
+index f902a7f..a4efa33 100644
+--- a/control.c
++++ b/control.c
+@@ -361,7 +361,6 @@ static struct file_system_type fuse_ctl_fs_type = {
+ 	.init_fs_context = fuse_ctl_init_fs_context,
+ 	.kill_sb	= fuse_ctl_kill_sb,
+ };
+-MODULE_ALIAS_FS("fusectl");
+ 
+ int __init fuse_ctl_init(void)
+ {
+diff --git a/dax.c b/dax.c
+index f6cf00a..97666b3 100644
+--- a/dax.c
++++ b/dax.c
+@@ -1351,4 +1351,3 @@ void fuse_dax_cancel_work(struct fuse_conn *fc)
+ 		cancel_delayed_work_sync(&fcd->free_work);
+ 
+ }
+-EXPORT_SYMBOL_GPL(fuse_dax_cancel_work);
+diff --git a/dev.c b/dev.c
+index 7ec6039..f0a25ea 100644
+--- a/dev.c
++++ b/dev.c
+@@ -27,8 +27,6 @@
+ 
+ #include "fuse_trace.h"
+ 
+-MODULE_ALIAS_MISCDEV(FUSE_MINOR);
+-MODULE_ALIAS("devname:fuse");
+ 
+ static struct kmem_cache *fuse_req_cachep;
+ 
+@@ -300,7 +298,6 @@ unsigned int fuse_len_args(unsigned int numargs, struct fuse_arg *args)
+ 
+ 	return nbytes;
+ }
+-EXPORT_SYMBOL_GPL(fuse_len_args);
+ 
+ static u64 fuse_get_unique_locked(struct fuse_iqueue *fiq)
+ {
+@@ -318,13 +315,11 @@ u64 fuse_get_unique(struct fuse_iqueue *fiq)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(fuse_get_unique);
+ 
+ unsigned int fuse_req_hash(u64 unique)
+ {
+ 	return hash_long(unique & ~FUSE_INT_REQ_BIT, FUSE_PQ_HASH_BITS);
+ }
+-EXPORT_SYMBOL_GPL(fuse_req_hash);
+ 
+ /*
+  * A new request is available, wake fiq->waitq
+@@ -392,7 +387,6 @@ inline void fuse_request_assign_unique(struct fuse_iqueue *fiq,
+ 	/* tracepoint captures in.h.unique and in.h.len */
+ 	trace_fuse_request_send(req);
+ }
+-EXPORT_SYMBOL_GPL(fuse_request_assign_unique);
+ 
+ static void fuse_dev_queue_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ {
+@@ -414,7 +408,6 @@ const struct fuse_iqueue_ops fuse_dev_fiq_ops = {
+ 	.send_interrupt	= fuse_dev_queue_interrupt,
+ 	.send_req	= fuse_dev_queue_req,
+ };
+-EXPORT_SYMBOL_GPL(fuse_dev_fiq_ops);
+ 
+ static void fuse_send_one(struct fuse_iqueue *fiq, struct fuse_req *req)
+ {
+@@ -518,7 +511,6 @@ void fuse_request_end(struct fuse_req *req)
+ put_request:
+ 	fuse_put_request(req);
+ }
+-EXPORT_SYMBOL_GPL(fuse_request_end);
+ 
+ static int queue_interrupt(struct fuse_req *req)
+ {
+@@ -795,7 +787,6 @@ int fuse_simple_background(struct fuse_mount *fm, struct fuse_args *args,
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(fuse_simple_background);
+ 
+ static int fuse_simple_notify_reply(struct fuse_mount *fm,
+ 				    struct fuse_args *args, u64 unique)
+@@ -2549,7 +2540,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
+ 		spin_unlock(&fc->lock);
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(fuse_abort_conn);
+ 
+ void fuse_wait_aborted(struct fuse_conn *fc)
+ {
+@@ -2587,7 +2577,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
+ 	}
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(fuse_dev_release);
+ 
+ static int fuse_dev_fasync(int fd, struct file *file, int on)
+ {
+@@ -2745,7 +2734,6 @@ const struct file_operations fuse_dev_operations = {
+ 	.show_fdinfo	= fuse_dev_show_fdinfo,
+ #endif
+ };
+-EXPORT_SYMBOL_GPL(fuse_dev_operations);
+ 
+ static struct miscdevice fuse_miscdevice = {
+ 	.minor = FUSE_MINOR,
+@@ -2762,20 +2750,12 @@ int __init fuse_dev_init(void)
+ 	if (!fuse_req_cachep)
+ 		goto out;
+ 
+-	err = misc_register(&fuse_miscdevice);
+-	if (err)
+-		goto out_cache_clean;
+-
+ 	return 0;
+-
+- out_cache_clean:
+-	kmem_cache_destroy(fuse_req_cachep);
+  out:
+ 	return err;
+ }
+ 
+ void fuse_dev_cleanup(void)
+ {
+-	misc_deregister(&fuse_miscdevice);
+ 	kmem_cache_destroy(fuse_req_cachep);
+ }
+diff --git a/dir.c b/dir.c
+index c4f2afd..e884305 100644
+--- a/dir.c
++++ b/dir.c
+@@ -325,7 +325,10 @@ void fuse_invalidate_attr(struct inode *inode)
+ 
+ static void fuse_dir_changed(struct inode *dir)
+ {
+-	fuse_invalidate_attr(dir);
++	/* Adding or removing a name leaves the directory's owner and mode alone. */
++	u32 same = krunfs_fast & 1 ? STATX_MODE | STATX_UID | STATX_GID : 0;
++
++	fuse_invalidate_attr_mask(dir, STATX_BASIC_STATS & ~same);
+ 	inode_maybe_inc_iversion(dir, false);
+ }
+ 
+@@ -407,7 +410,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+ 	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+-		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
++		 (flags & (LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
++		 ((flags & LOOKUP_EXCL) && !(inode && (krunfs_fast & 8)))) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+ 		struct fuse_forget_link *forget;
+@@ -537,7 +541,14 @@ static struct vfsmount *fuse_dentry_automount(struct path *path)
+ 	return mnt;
+ }
+ 
++static void fuse_dentry_prune(struct dentry *entry)
++{
++	if (!IS_ROOT(entry) && d_really_is_positive(entry))
++		krunfs_dir_incomplete(d_inode(entry->d_parent));
++}
++
+ const struct dentry_operations fuse_dentry_operations = {
++	.d_prune	= fuse_dentry_prune,
+ 	.d_revalidate	= fuse_dentry_revalidate,
+ 	.d_delete	= fuse_dentry_delete,
+ 	.d_init		= fuse_dentry_init,
+@@ -631,6 +642,14 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 	fc = get_fuse_conn_super(dir->i_sb);
+ 	epoch = atomic_read(&fc->epoch);
+ 
++	if ((krunfs_fast & 16) && krunfs_name_missing(dir, &entry->d_name, epoch)) {
++		/* Set before the dentry is visible, or a racing lookup invalidates it */
++		fuse_dentry_set_epoch(entry, epoch);
++		fuse_invalidate_entry_cache(entry);
++		newent = d_splice_alias(NULL, entry);
++		return newent;
++	}
++
+ 	locked = fuse_lock_inode(dir);
+ 	err = fuse_lookup_name(dir->i_sb, get_node_id(dir), &entry->d_name,
+ 			       &outarg, &inode);
+@@ -930,6 +949,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	return err;
+ 
+ out_free_ff:
++	krunfs_dir_incomplete(dir);
+ 	fuse_file_free(ff);
+ out_put_forget_req:
+ 	kfree(forget);
+@@ -950,6 +970,17 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+ 	if (fuse_is_bad(dir))
+ 		return -EIO;
+ 
++	/* An exclusive create needs no lookup first; an existing file ends up below. */
++	if ((krunfs_fast & 2) && d_in_lookup(entry) && (flags & O_CREAT) && !fc->no_create) {
++		file->f_mode |= FMODE_CREATED;
++		err = fuse_create_open(idmap, dir, entry, file, flags | O_EXCL, mode, FUSE_CREATE);
++		if (err != -EEXIST && err != -ENOSYS)
++			return err;
++		file->f_mode &= ~FMODE_CREATED;
++		if (err == -ENOSYS)
++			fc->no_create = 1;
++	}
++
+ 	if (d_in_lookup(entry)) {
+ 		struct dentry *res = fuse_lookup(dir, entry, 0);
+ 		if (res || d_really_is_positive(entry))
+@@ -1034,6 +1065,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+ 	}
+ 	kfree(forget);
+ 
++	if (args->opcode == FUSE_MKDIR)
++		WRITE_ONCE(get_fuse_inode(inode)->complete, epoch + 1);
+ 	d_drop(entry);
+ 	d = d_splice_alias(inode, entry);
+ 	if (IS_ERR(d))
+@@ -1046,10 +1079,12 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+ 		fuse_dentry_set_epoch(entry, epoch);
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	}
++	krunfs_dir_add_name(dir, &entry->d_name);
+ 	fuse_dir_changed(dir);
+ 	return d;
+ 
+  out_put_forget_req:
++	krunfs_dir_incomplete(dir);
+ 	if (err == -EEXIST)
+ 		fuse_invalidate_entry(entry);
+ 	kfree(forget);
+@@ -1280,6 +1315,9 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
+ 		if (flags & RENAME_EXCHANGE)
+ 			fuse_update_ctime(d_inode(newent));
+ 
++		krunfs_dir_add_name(newdir, &newent->d_name);
++		if (flags & RENAME_EXCHANGE)
++			krunfs_dir_add_name(olddir, &oldent->d_name);
+ 		fuse_dir_changed(olddir);
+ 		if (olddir != newdir)
+ 			fuse_dir_changed(newdir);
+@@ -1607,6 +1645,7 @@ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
+ 	inode_lock_nested(parent, I_MUTEX_PARENT);
+ 	if (!S_ISDIR(parent->i_mode))
+ 		goto unlock;
++	krunfs_dir_incomplete(parent);
+ 
+ 	err = -ENOENT;
+ 	dir = d_find_alias(parent);
+diff --git a/file.c b/file.c
+index 976c0ca..c0591f6 100644
+--- a/file.c
++++ b/file.c
+@@ -191,7 +191,6 @@ int fuse_do_open(struct fuse_mount *fm, u64 nodeid, struct file *file,
+ 
+ 	return PTR_ERR_OR_ZERO(ff);
+ }
+-EXPORT_SYMBOL_GPL(fuse_do_open);
+ 
+ static void fuse_link_write_file(struct file *file)
+ {
+@@ -413,7 +412,6 @@ void fuse_sync_release(struct fuse_inode *fi, struct fuse_file *ff,
+ 	fuse_prepare_release(fi, ff, flags, FUSE_RELEASE, true);
+ 	fuse_file_put(ff, true);
+ }
+-EXPORT_SYMBOL_GPL(fuse_sync_release);
+ 
+ /*
+  * Scramble the ID space with XTEA, so that the value of the files_struct
+@@ -1752,7 +1750,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
+ 
+ 	return res > 0 ? res : err;
+ }
+-EXPORT_SYMBOL_GPL(fuse_direct_io);
+ 
+ static ssize_t __fuse_direct_read(struct fuse_io_priv *io,
+ 				  struct iov_iter *iter,
+@@ -2774,7 +2771,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
+ 	}
+ 	return EPOLLERR;
+ }
+-EXPORT_SYMBOL_GPL(fuse_file_poll);
+ 
+ /*
+  * This is called from fuse_handle_notify() on FUSE_NOTIFY_POLL and
+diff --git a/fuse_i.h b/fuse_i.h
+index 338ebfa..8ac8233 100644
+--- a/fuse_i.h
++++ b/fuse_i.h
+@@ -14,6 +14,9 @@
+ #endif
+ 
+ #include "args.h"
++#include <linux/bitmap.h>
++#include <linux/ctype.h>
++#include <linux/hash.h>
+ #include <linux/fuse.h>
+ #include <linux/fs.h>
+ #include <linux/mount.h>
+@@ -114,6 +117,13 @@ struct fuse_backing {
+ 	struct rcu_head rcu;
+ };
+ 
++#define KRUNFS_NAME_BITS 256
++
++/* Bits: 1 no GETATTR of a directory, 2 no LOOKUP before CREATE, 4 no GETXATTR on a new file,
++ * 8 mkdir of an existing directory, 16 missing names in a complete directory,
++ * 64 no wakeup of the host for FORGET */
++extern unsigned int krunfs_fast;
++
+ /** FUSE inode */
+ struct fuse_inode {
+ 	/** Inode data */
+@@ -198,6 +208,18 @@ struct fuse_inode {
+ 	};
+ 
+ 	/** Miscellaneous bits describing inode state */
++	/*
++	 * Epoch + 1 while every name in this directory has a dentry, else 0. Set when this guest made
++	 * the directory; cleared by a host change, a failed create or a dropped dentry.
++	 */
++	int complete;
++
++	/*
++	 * Case-folded hashes of the names created in a "complete" directory: the host may ignore
++	 * case, so a missing name is only certain if no name with the same hash exists.
++	 */
++	DECLARE_BITMAP(names, KRUNFS_NAME_BITS);
++
+ 	unsigned long state;
+ 
+ 	/** Lock for serializing lookup and readdir for back compatibility*/
+@@ -1007,6 +1029,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
+ 	return container_of(inode, struct fuse_inode, inode);
+ }
+ 
++/* Bit of a name in fuse_inode.names; negative if folding its case takes more than ASCII rules. */
++static inline int krunfs_name_bit(const struct qstr *name)
++{
++	u32 hash = 2166136261u;
++	unsigned int i;
++
++	for (i = 0; i < name->len; i++) {
++		if (!isascii(name->name[i]))
++			return -1;
++		hash = (hash ^ tolower(name->name[i])) * 16777619;
++	}
++	return hash_32(hash, ilog2(KRUNFS_NAME_BITS));
++}
++
++static inline void krunfs_dir_add_name(struct inode *dir, const struct qstr *name)
++{
++	struct fuse_inode *fi = get_fuse_inode(dir);
++	int bit;
++
++	if (!READ_ONCE(fi->complete))
++		return;
++	bit = krunfs_name_bit(name);
++	if (bit < 0)
++		WRITE_ONCE(fi->complete, 0);
++	else
++		set_bit(bit, fi->names);
++}
++
++static inline bool krunfs_name_missing(struct inode *dir, const struct qstr *name, int epoch)
++{
++	struct fuse_inode *fi = get_fuse_inode(dir);
++	int bit;
++
++	if (READ_ONCE(fi->complete) != epoch + 1)
++		return false;
++	bit = krunfs_name_bit(name);
++	return bit >= 0 && !test_bit(bit, fi->names);
++}
++
++static inline void krunfs_dir_incomplete(struct inode *dir)
++{
++	if (READ_ONCE(get_fuse_inode(dir)->complete))
++		WRITE_ONCE(get_fuse_inode(dir)->complete, 0);
++}
++
++/* A created file: its dentry may come without a lookup before it (fast & 2). */
++static inline void krunfs_instantiate(struct dentry *entry, struct inode *inode)
++{
++	if (krunfs_fast & 4)
++		inode_set_flags(inode, S_NOSEC, S_NOSEC);
++	krunfs_dir_add_name(d_inode(entry->d_parent), &entry->d_name);
++	if (d_in_lookup(entry))
++		d_add(entry, inode);
++	else
++		d_instantiate(entry, inode);
++}
++/* Not at the call in dir.c: the lines around it differ between Ubuntu's 7.0 kernels, so a patch would not apply. */
++#define d_instantiate krunfs_instantiate
++
+ static inline u64 get_node_id(struct inode *inode)
+ {
+ 	return get_fuse_inode(inode)->nodeid;
+@@ -1194,6 +1275,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
+  * Initialize the client device
+  */
+ int fuse_dev_init(void);
++int krunfs_core_init(void);
++void krunfs_core_exit(void);
+ 
+ /**
+  * Cleanup the client device
+diff --git a/fuse_trace.h b/fuse_trace.h
+index bbe9ddd..70776ab 100644
+--- a/fuse_trace.h
++++ b/fuse_trace.h
+@@ -1,6 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #undef TRACE_SYSTEM
+-#define TRACE_SYSTEM fuse
++#define TRACE_SYSTEM krunfs
+ 
+ #if !defined(_TRACE_FUSE_H) || defined(TRACE_HEADER_MULTI_READ)
+ #define _TRACE_FUSE_H
+diff --git a/inode.c b/inode.c
+index f13f332..9d9e855 100644
+--- a/inode.c
++++ b/inode.c
+@@ -28,9 +28,6 @@
+ #include <linux/pid_namespace.h>
+ #include <uapi/linux/magic.h>
+ 
+-MODULE_AUTHOR("Miklos Szeredi <miklos@szeredi.hu>");
+-MODULE_DESCRIPTION("Filesystem in Userspace");
+-MODULE_LICENSE("GPL");
+ 
+ static struct kmem_cache *fuse_inode_cachep;
+ struct list_head fuse_conn_list;
+@@ -570,6 +567,8 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
+ 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
+ 	spin_unlock(&fi->lock);
+ 
++	if (S_ISDIR(inode->i_mode))
++		krunfs_dir_incomplete(inode);
+ 	fuse_invalidate_attr(inode);
+ 	forget_all_cached_acls(inode);
+ 	if (offset >= 0) {
+@@ -1008,7 +1007,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
+ 	list_add(&fm->fc_entry, &fc->mounts);
+ 	fm->fc = fc;
+ }
+-EXPORT_SYMBOL_GPL(fuse_conn_init);
+ 
+ static void delayed_release(struct rcu_head *p)
+ {
+@@ -1045,14 +1043,12 @@ void fuse_conn_put(struct fuse_conn *fc)
+ 		fuse_backing_files_free(fc);
+ 	call_rcu(&fc->rcu, delayed_release);
+ }
+-EXPORT_SYMBOL_GPL(fuse_conn_put);
+ 
+ struct fuse_conn *fuse_conn_get(struct fuse_conn *fc)
+ {
+ 	refcount_inc(&fc->count);
+ 	return fc;
+ }
+-EXPORT_SYMBOL_GPL(fuse_conn_get);
+ 
+ static struct inode *fuse_get_root_inode(struct super_block *sb, unsigned int mode)
+ {
+@@ -1565,14 +1561,12 @@ int fuse_send_init(struct fuse_mount *fm)
+ 		return -ENOTCONN;
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(fuse_send_init);
+ 
+ void fuse_free_conn(struct fuse_conn *fc)
+ {
+ 	WARN_ON(!list_empty(&fc->devices));
+ 	kfree(fc);
+ }
+-EXPORT_SYMBOL_GPL(fuse_free_conn);
+ 
+ static int fuse_bdi_init(struct fuse_conn *fc, struct super_block *sb)
+ {
+@@ -1632,7 +1626,6 @@ struct fuse_dev *fuse_dev_alloc(void)
+ 
+ 	return fud;
+ }
+-EXPORT_SYMBOL_GPL(fuse_dev_alloc);
+ 
+ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
+ {
+@@ -1641,7 +1634,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
+ 	list_add_tail(&fud->entry, &fc->devices);
+ 	spin_unlock(&fc->lock);
+ }
+-EXPORT_SYMBOL_GPL(fuse_dev_install);
+ 
+ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
+ {
+@@ -1654,7 +1646,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
+ 	fuse_dev_install(fud, fc);
+ 	return fud;
+ }
+-EXPORT_SYMBOL_GPL(fuse_dev_alloc_install);
+ 
+ void fuse_dev_free(struct fuse_dev *fud)
+ {
+@@ -1670,7 +1661,6 @@ void fuse_dev_free(struct fuse_dev *fud)
+ 	kfree(fud->pq.processing);
+ 	kfree(fud);
+ }
+-EXPORT_SYMBOL_GPL(fuse_dev_free);
+ 
+ static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
+ 				      const struct fuse_inode *fi)
+@@ -1820,7 +1810,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
+ 	fsc->ops = &fuse_context_submount_ops;
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(fuse_init_fs_context_submount);
+ 
+ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
+ {
+@@ -1927,7 +1916,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
+  err:
+ 	return err;
+ }
+-EXPORT_SYMBOL_GPL(fuse_fill_super_common);
+ 
+ static int fuse_fill_super(struct super_block *sb, struct fs_context *fsc)
+ {
+@@ -2082,7 +2070,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
+ 
+ 	return last;
+ }
+-EXPORT_SYMBOL_GPL(fuse_mount_remove);
+ 
+ void fuse_conn_destroy(struct fuse_mount *fm)
+ {
+@@ -2101,7 +2088,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
+ 		mutex_unlock(&fuse_mutex);
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(fuse_conn_destroy);
+ 
+ static void fuse_sb_destroy(struct super_block *sb)
+ {
+@@ -2120,7 +2106,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
+ 	fuse_conn_put(fm->fc);
+ 	kfree_rcu(fm, rcu);
+ }
+-EXPORT_SYMBOL(fuse_mount_destroy);
+ 
+ static void fuse_kill_sb_anon(struct super_block *sb)
+ {
+@@ -2137,7 +2122,6 @@ static struct file_system_type fuse_fs_type = {
+ 	.parameters	= fuse_fs_parameters,
+ 	.kill_sb	= fuse_kill_sb_anon,
+ };
+-MODULE_ALIAS_FS("fuse");
+ 
+ #ifdef CONFIG_BLOCK
+ static void fuse_kill_sb_blk(struct super_block *sb)
+@@ -2155,7 +2139,6 @@ static struct file_system_type fuseblk_fs_type = {
+ 	.kill_sb	= fuse_kill_sb_blk,
+ 	.fs_flags	= FS_REQUIRES_DEV | FS_HAS_SUBTYPE | FS_ALLOW_IDMAP,
+ };
+-MODULE_ALIAS_FS("fuseblk");
+ 
+ static inline int register_fuseblk(void)
+ {
+@@ -2264,57 +2247,30 @@ static void fuse_sysfs_cleanup(void)
+ 	kobject_put(fuse_kobj);
+ }
+ 
+-static int __init fuse_init(void)
++int __init krunfs_core_init(void)
+ {
+-	int res;
+-
+-	pr_info("init (API version %i.%i)\n",
+-		FUSE_KERNEL_VERSION, FUSE_KERNEL_MINOR_VERSION);
++	int err;
+ 
+ 	INIT_LIST_HEAD(&fuse_conn_list);
+-	res = fuse_fs_init();
+-	if (res)
+-		goto err;
+-
+-	res = fuse_dev_init();
+-	if (res)
+-		goto err_fs_cleanup;
+-
+-	res = fuse_sysfs_init();
+-	if (res)
+-		goto err_dev_cleanup;
+-
+-	res = fuse_ctl_init();
+-	if (res)
+-		goto err_sysfs_cleanup;
+-
++	fuse_inode_cachep = kmem_cache_create("krunfs_inode", sizeof(struct fuse_inode), 0,
++			SLAB_HWCACHE_ALIGN|SLAB_ACCOUNT|SLAB_RECLAIM_ACCOUNT, fuse_inode_init_once);
++	if (!fuse_inode_cachep)
++		return -ENOMEM;
++	err = fuse_dev_init();
++	if (err) {
++		kmem_cache_destroy(fuse_inode_cachep);
++		return err;
++	}
+ 	fuse_dentry_tree_init();
+-
+ 	sanitize_global_limit(&max_user_bgreq);
+ 	sanitize_global_limit(&max_user_congthresh);
+-
+ 	return 0;
+-
+- err_sysfs_cleanup:
+-	fuse_sysfs_cleanup();
+- err_dev_cleanup:
+-	fuse_dev_cleanup();
+- err_fs_cleanup:
+-	fuse_fs_cleanup();
+- err:
+-	return res;
+ }
+ 
+-static void __exit fuse_exit(void)
++void krunfs_core_exit(void)
+ {
+-	pr_debug("exit\n");
+-
+ 	fuse_dentry_tree_cleanup();
+-	fuse_ctl_cleanup();
+-	fuse_sysfs_cleanup();
+-	fuse_fs_cleanup();
++	rcu_barrier();
++	kmem_cache_destroy(fuse_inode_cachep);
+ 	fuse_dev_cleanup();
+ }
+-
+-module_init(fuse_init);
+-module_exit(fuse_exit);
+diff --git a/ioctl.c b/ioctl.c
+index fdc175e..4ca4762 100644
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -407,7 +407,6 @@ long fuse_do_ioctl(struct file *file, unsigned int cmd, unsigned long arg,
+ 
+ 	return err ? err : outarg.result;
+ }
+-EXPORT_SYMBOL_GPL(fuse_do_ioctl);
+ 
+ long fuse_ioctl_common(struct file *file, unsigned int cmd,
+ 		       unsigned long arg, unsigned int flags)
+diff --git a/virtio_fs.c b/virtio_fs.c
+index 62ed14d..1a69e4f 100644
+--- a/virtio_fs.c
++++ b/virtio_fs.c
+@@ -27,6 +27,8 @@
+ #include "fuse_dev_i.h"
+ 
+ static unsigned int poll_us;
++unsigned int krunfs_fast = 95;
++module_param_named(fast, krunfs_fast, uint, 0644);
+ module_param(poll_us, uint, 0644);
+ MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
+ 
+@@ -70,6 +72,7 @@ struct virtio_fs_vq {
+ 	struct list_head queued_reqs;
+ 	struct list_head end_reqs;	/* End these requests */
+ 	struct work_struct dispatch_work;
++	struct delayed_work kick_work;	/* Kicks for requests nobody waits for */
+ 	struct fuse_dev *fud;
+ 	bool connected;
+ 	long in_flight;
+@@ -311,8 +314,32 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
+ 	virtio_fs_put(vfs);
+ }
+ 
++static void virtio_fs_kick_work(struct work_struct *work)
++{
++	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
++						 kick_work.work);
++	bool notify;
++
++	spin_lock(&fsvq->lock);
++	notify = fsvq->connected && virtqueue_kick_prepare(fsvq->vq);
++	spin_unlock(&fsvq->lock);
++	if (notify)
++		virtqueue_notify(fsvq->vq);
++}
++
++/*
++ * Nobody waits for the reply to this request: leave the kick to the next
++ * request on the queue, or to a timer if none follows.
++ */
++static void virtio_fs_kick_later(struct virtio_fs_vq *fsvq)
++{
++	if (!delayed_work_pending(&fsvq->kick_work))
++		schedule_delayed_work(&fsvq->kick_work, msecs_to_jiffies(4));
++}
++
+ static void virtio_fs_drain_queue(struct virtio_fs_vq *fsvq)
+ {
++	flush_delayed_work(&fsvq->kick_work);
+ 	WARN_ON(fsvq->in_flight < 0);
+ 
+ 	/* Wait for in flight requests to finish.*/
+@@ -642,7 +669,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+ 	struct scatterlist sg;
+ 	struct virtqueue *vq;
+ 	int ret = 0;
+-	bool notify;
++	bool notify, lazy;
+ 	struct virtio_fs_forget_req *req = &forget->req;
+ 
+ 	spin_lock(&fsvq->lock);
+@@ -679,7 +706,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+ 
+ 	if (!in_flight)
+ 		inc_in_flight_req(fsvq);
+-	notify = virtqueue_kick_prepare(vq);
++	lazy = krunfs_fast & 64;
++	notify = !lazy && virtqueue_kick_prepare(vq);
++	if (lazy)
++		virtio_fs_kick_later(fsvq);
+ 	spin_unlock(&fsvq->lock);
+ 
+ 	if (notify)
+@@ -1010,6 +1040,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
+ 	INIT_LIST_HEAD(&fsvq->end_reqs);
+ 	init_completion(&fsvq->in_flight_zero);
+ 
++	INIT_DELAYED_WORK(&fsvq->kick_work, virtio_fs_kick_work);
+ 	if (vq_type == VQ_REQUEST) {
+ 		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
+ 		INIT_WORK(&fsvq->dispatch_work,
+@@ -2187,10 +2218,16 @@ static int __init virtio_fs_init(void)
+ {
+ 	int ret;
+ 
+-	ret = virtio_fs_sysfs_init();
++	ret = krunfs_core_init();
+ 	if (ret < 0)
+ 		return ret;
+ 
++	ret = virtio_fs_sysfs_init();
++	if (ret < 0) {
++		krunfs_core_exit();
++		return ret;
++	}
++
+ 	ret = register_virtio_driver(&virtio_fs_driver);
+ 	if (ret < 0)
+ 		goto sysfs_exit;
+@@ -2211,6 +2248,7 @@ unregister_virtio_driver:
+ 	unregister_virtio_driver(&virtio_fs_driver);
+ sysfs_exit:
+ 	virtio_fs_sysfs_exit();
++	krunfs_core_exit();
+ 	return ret;
+ }
+ module_init(virtio_fs_init);
+@@ -2221,6 +2259,7 @@ static void __exit virtio_fs_exit(void)
+ 	unregister_filesystem(&virtio_fs_type);
+ 	unregister_virtio_driver(&virtio_fs_driver);
+ 	virtio_fs_sysfs_exit();
++	krunfs_core_exit();
+ }
+ module_exit(virtio_fs_exit);
+ 
