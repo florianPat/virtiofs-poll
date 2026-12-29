@@ -1,0 +1,3 @@
+obj-m := virtiofs.o
+virtiofs-y := trace.o dev.o dir.o file.o inode.o control.o xattr.o acl.o readdir.o ioctl.o iomode.o dax.o passthrough.o backing.o dev_uring.o virtio_fs.o
+ccflags-y := -I$(src)
