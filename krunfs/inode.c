@@ -580,6 +580,12 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	pgoff_t pg_end;
 
 	inode = fuse_ilookup(fc, nodeid, NULL);
+	if (!inode) {
+		/* A reply on its way may bring this inode with attributes from before the change. */
+		atomic64_inc(&fc->evict_ctr);
+		smp_mb__after_atomic();
+		inode = fuse_ilookup(fc, nodeid, NULL);
+	}
 	if (!inode)
 		return -ENOENT;
 

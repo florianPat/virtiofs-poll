@@ -2066,6 +2066,9 @@ static int fuse_notify_resend(struct fuse_conn *fc)
 static int fuse_notify_inc_epoch(struct fuse_conn *fc)
 {
 	WRITE_ONCE(fc->epoch_version, atomic64_inc_return(&fc->attr_version));
+	/* The same for new inodes: replies on their way may have attributes from before the change. */
+	atomic64_inc(&fc->evict_ctr);
+	smp_mb__after_atomic();
 	atomic_inc(&fc->epoch);
 	if (inval_wq)
 		schedule_work(&fc->epoch_work);
