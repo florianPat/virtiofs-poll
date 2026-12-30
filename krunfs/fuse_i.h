@@ -925,6 +925,9 @@ struct fuse_conn {
 	/** attr_version when the epoch last changed */
 	u64 epoch_version;
 
+	/** The host does not send file contents with the reply to OPEN */
+	bool no_open_read;
+
 	/** Version counter for evict inode */
 	atomic64_t evict_ctr;
 

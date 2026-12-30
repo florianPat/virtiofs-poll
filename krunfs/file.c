@@ -23,12 +23,84 @@
 #include <linux/task_io_accounting_ops.h>
 #include <linux/iomap.h>
 
+/* open_flags of an OPEN and of its reply: libkrun appends the start of the file */
+#define KRUNFS_OPEN_READ (1U << 31)
+#define KRUNFS_OPEN_FOLIOS 8
+
+struct krunfs_open_read {
+	struct fuse_args_pages ap;
+	struct folio *folios[KRUNFS_OPEN_FOLIOS];
+	struct fuse_folio_desc descs[KRUNFS_OPEN_FOLIOS];
+};
+
+/*
+ * Puts empty, locked folios for a small file into the page cache, as readahead does, so that an
+ * invalidation that arrives meanwhile waits for them and then drops them.
+ */
+static void krunfs_open_read_begin(struct inode *inode, unsigned int open_flags,
+				   struct krunfs_open_read *or)
+{
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct address_space *mapping = inode->i_mapping;
+	loff_t size = i_size_read(inode);
+	gfp_t gfp = readahead_gfp_mask(mapping);
+	unsigned int i;
+
+	or->ap.num_folios = 0;
+	if (!(krunfs_fast & 256) || fc->no_open_read || !S_ISREG(inode->i_mode) ||
+	    (open_flags & (O_ACCMODE | O_TRUNC | O_DIRECT | O_PATH)) != O_RDONLY ||
+	    fc->writeback_cache || FUSE_IS_DAX(inode) || !size ||
+	    size > KRUNFS_OPEN_FOLIOS * PAGE_SIZE || mapping->nrpages ||
+	    mapping_min_folio_order(mapping))
+		return;
+
+	or->ap.folios = or->folios;
+	or->ap.descs = or->descs;
+	filemap_invalidate_lock_shared(mapping);
+	for (i = 0; i < DIV_ROUND_UP(size, PAGE_SIZE); i++) {
+		struct folio *folio = filemap_alloc_folio(gfp, 0, NULL);
+
+		if (!folio)
+			break;
+		if (filemap_add_folio(mapping, folio, i, gfp)) {
+			folio_put(folio);
+			break;
+		}
+		or->folios[i] = folio;
+		or->descs[i].offset = 0;
+		or->descs[i].length = PAGE_SIZE;
+	}
+	filemap_invalidate_unlock_shared(mapping);
+	or->ap.num_folios = i;
+}
+
+/* A folio the reply did not fill up to the end of the file stays for a normal read. */
+static void krunfs_open_read_end(struct inode *inode, struct krunfs_open_read *or, int got)
+{
+	loff_t size = i_size_read(inode);
+	unsigned int i;
+
+	if (!or->ap.num_folios)
+		return;
+	for (i = 0; i < or->ap.num_folios; i++) {
+		if (got > 0 && got >= min_t(loff_t, size, (i + 1) * PAGE_SIZE))
+			folio_mark_uptodate(or->folios[i]);
+		folio_unlock(or->folios[i]);
+		folio_put(or->folios[i]);
+	}
+	if (got > 0)
+		fuse_invalidate_atime(inode);
+}
+
+/* Returns how many bytes of the file came with the reply. */
 static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
 			  unsigned int open_flags, int opcode,
-			  struct fuse_open_out *outargp)
+			  struct fuse_open_out *outargp,
+			  struct fuse_args_pages *data)
 {
 	struct fuse_open_in inarg;
-	FUSE_ARGS(args);
+	struct fuse_args_pages no_data = {};
+	struct fuse_args *args = data && data->num_folios ? &data->args : &no_data.args;
 
 	memset(&inarg, 0, sizeof(inarg));
 	inarg.flags = open_flags & ~(O_CREAT | O_EXCL | O_NOCTTY);
@@ -40,16 +112,24 @@ static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
 		inarg.open_flags |= FUSE_OPEN_KILL_SUIDGID;
 	}
 
-	args.opcode = opcode;
-	args.nodeid = nodeid;
-	args.in_numargs = 1;
-	args.in_args[0].size = sizeof(inarg);
-	args.in_args[0].value = &inarg;
-	args.out_numargs = 1;
-	args.out_args[0].size = sizeof(*outargp);
-	args.out_args[0].value = outargp;
+	args->opcode = opcode;
+	args->nodeid = nodeid;
+	args->in_numargs = 1;
+	args->in_args[0].size = sizeof(inarg);
+	args->in_args[0].value = &inarg;
+	args->out_numargs = 1;
+	args->out_args[0].size = sizeof(*outargp);
+	args->out_args[0].value = outargp;
+	if (args == &no_data.args)
+		return fuse_simple_request(fm, args);
 
-	return fuse_simple_request(fm, &args);
+	inarg.open_flags |= KRUNFS_OPEN_READ;
+	args->out_numargs = 2;
+	args->out_args[1].size = data->num_folios * PAGE_SIZE;
+	args->out_argvar = true;
+	args->out_pages = true;
+	args->page_zeroing = true;
+	return fuse_simple_request(fm, args);
 }
 
 struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
@@ -125,9 +205,11 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
 	}
 }
 
-struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
-				 unsigned int open_flags, bool isdir)
+static struct fuse_file *krunfs_file_open(struct fuse_mount *fm, u64 nodeid,
+					  unsigned int open_flags, bool isdir,
+					  struct inode *inode)
 {
+	struct krunfs_open_read or = {};
 	struct fuse_conn *fc = fm->fc;
 	struct fuse_file *ff;
 	int opcode = isdir ? FUSE_OPENDIR : FUSE_OPEN;
@@ -154,8 +236,15 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
 		struct fuse_open_out *outargp = &ff->args->open_outarg;
 		int err;
 
-		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp);
-		if (!err) {
+		if (inode)
+			krunfs_open_read_begin(inode, open_flags, &or);
+		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp, &or.ap);
+		if (inode)
+			krunfs_open_read_end(inode, &or, err);
+		if (err >= 0) {
+			if (or.ap.num_folios && !(outargp->open_flags & KRUNFS_OPEN_READ))
+				fc->no_open_read = true;
+			outargp->open_flags &= ~KRUNFS_OPEN_READ;
 			ff->fh = outargp->fh;
 			ff->open_flags = outargp->open_flags;
 		} else if (err != -ENOSYS) {
@@ -181,10 +270,17 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
 	return ff;
 }
 
+struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+				 unsigned int open_flags, bool isdir)
+{
+	return krunfs_file_open(fm, nodeid, open_flags, isdir, NULL);
+}
+
 int fuse_do_open(struct fuse_mount *fm, u64 nodeid, struct file *file,
 		 bool isdir)
 {
-	struct fuse_file *ff = fuse_file_open(fm, nodeid, file->f_flags, isdir);
+	struct fuse_file *ff = krunfs_file_open(fm, nodeid, file->f_flags, isdir,
+						isdir ? NULL : file_inode(file));
 
 	if (!IS_ERR(ff))
 		file->private_data = ff;
