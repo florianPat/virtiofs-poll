@@ -1013,7 +1013,7 @@ index 1b04b17..1554299 100644
  		return -ENOMEM;
  
 diff --git a/virtio_fs.c b/virtio_fs.c
-index 62ed14d..92a868d 100644
+index 62ed14d..5e8016a 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -27,6 +27,8 @@
@@ -1034,7 +1034,7 @@ index 62ed14d..92a868d 100644
  	struct fuse_dev *fud;
  	bool connected;
  	long in_flight;
-@@ -311,8 +315,32 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
+@@ -311,8 +315,33 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
  	virtio_fs_put(vfs);
  }
  
@@ -1045,7 +1045,8 @@ index 62ed14d..92a868d 100644
 +	bool notify;
 +
 +	spin_lock(&fsvq->lock);
-+	notify = fsvq->connected && virtqueue_kick_prepare(fsvq->vq);
++	/* Also when disconnected: virtio_fs_drain_queue() waits for what is queued. */
++	notify = virtqueue_kick_prepare(fsvq->vq);
 +	spin_unlock(&fsvq->lock);
 +	if (notify)
 +		virtqueue_notify(fsvq->vq);
@@ -1067,7 +1068,7 @@ index 62ed14d..92a868d 100644
  	WARN_ON(fsvq->in_flight < 0);
  
  	/* Wait for in flight requests to finish.*/
-@@ -642,7 +670,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -642,7 +671,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  	struct scatterlist sg;
  	struct virtqueue *vq;
  	int ret = 0;
@@ -1076,7 +1077,7 @@ index 62ed14d..92a868d 100644
  	struct virtio_fs_forget_req *req = &forget->req;
  
  	spin_lock(&fsvq->lock);
-@@ -679,7 +707,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -679,7 +708,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  
  	if (!in_flight)
  		inc_in_flight_req(fsvq);
@@ -1088,7 +1089,7 @@ index 62ed14d..92a868d 100644
  	spin_unlock(&fsvq->lock);
  
  	if (notify)
-@@ -1010,6 +1041,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
+@@ -1010,6 +1042,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
  	INIT_LIST_HEAD(&fsvq->end_reqs);
  	init_completion(&fsvq->in_flight_zero);
  
@@ -1096,7 +1097,7 @@ index 62ed14d..92a868d 100644
  	if (vq_type == VQ_REQUEST) {
  		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
  		INIT_WORK(&fsvq->dispatch_work,
-@@ -1465,6 +1497,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
+@@ -1465,6 +1498,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
  	return total_sgs;
  }
  
@@ -1115,7 +1116,7 @@ index 62ed14d..92a868d 100644
  /* Add a request to a virtqueue and kick the device */
  static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
  				 struct fuse_req *req, bool in_flight,
-@@ -1551,7 +1595,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+@@ -1551,7 +1596,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
  
  	if (!in_flight)
  		inc_in_flight_req(fsvq);
@@ -1131,7 +1132,7 @@ index 62ed14d..92a868d 100644
  
  	spin_unlock(&fsvq->lock);
  
-@@ -2187,10 +2238,16 @@ static int __init virtio_fs_init(void)
+@@ -2187,10 +2239,16 @@ static int __init virtio_fs_init(void)
  {
  	int ret;
  
@@ -1149,7 +1150,7 @@ index 62ed14d..92a868d 100644
  	ret = register_virtio_driver(&virtio_fs_driver);
  	if (ret < 0)
  		goto sysfs_exit;
-@@ -2211,6 +2268,7 @@ unregister_virtio_driver:
+@@ -2211,6 +2269,7 @@ unregister_virtio_driver:
  	unregister_virtio_driver(&virtio_fs_driver);
  sysfs_exit:
  	virtio_fs_sysfs_exit();
@@ -1157,7 +1158,7 @@ index 62ed14d..92a868d 100644
  	return ret;
  }
  module_init(virtio_fs_init);
-@@ -2221,6 +2279,7 @@ static void __exit virtio_fs_exit(void)
+@@ -2221,6 +2280,7 @@ static void __exit virtio_fs_exit(void)
  	unregister_filesystem(&virtio_fs_type);
  	unregister_virtio_driver(&virtio_fs_driver);
  	virtio_fs_sysfs_exit();

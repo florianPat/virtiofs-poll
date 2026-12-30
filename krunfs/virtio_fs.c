@@ -322,7 +322,8 @@ static void virtio_fs_kick_work(struct work_struct *work)
 	bool notify;
 
 	spin_lock(&fsvq->lock);
-	notify = fsvq->connected && virtqueue_kick_prepare(fsvq->vq);
+	/* Also when disconnected: virtio_fs_drain_queue() waits for what is queued. */
+	notify = virtqueue_kick_prepare(fsvq->vq);
 	spin_unlock(&fsvq->lock);
 	if (notify)
 		virtqueue_notify(fsvq->vq);
