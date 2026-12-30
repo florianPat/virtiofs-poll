@@ -5,7 +5,7 @@
 # and apply patches/virtiofs-poll.patch. A kernel this cannot handle fails the build, and the stock
 # virtiofs module stays in use (no polling, no notifications, libkrun keeps short cache timeouts).
 set -eu
-IMPORTED=7.0.0-44.44
+IMPORTED=7.0.0-56.56
 FILES="virtio_fs.c fuse_i.h fuse_dev_i.h args.h"
 version=$(dpkg-query -W -f '${Version}' "linux-image-$1")
 version=${version%%~*}

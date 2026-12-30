@@ -1,7 +1,7 @@
 # virtiofs with request polling
 
 The `virtiofs` module of Ubuntu's 7.0 kernel (`fs/fuse/virtio_fs.c` and the FUSE headers it needs, tag
-`Ubuntu-7.0.0-44.44` of the resolute kernel tree, GPL-2.0), plus a `poll_us` parameter: after a
+`Ubuntu-7.0.0-56.56` of the resolute kernel tree, GPL-2.0), plus a `poll_us` parameter: after a
 synchronous request is queued, the sender busy-waits up to `poll_us` microseconds for the reply and ends
 it itself, so the reply needs no interrupt, workqueue run and wakeup. FLUSH and WRITEs up to `poll_write_max`
 bytes (64 KiB) are polled too; READ, larger WRITEs, FSYNC, lock waits and background requests are not.

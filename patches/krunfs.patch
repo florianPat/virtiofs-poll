@@ -20,7 +20,7 @@ index f6cf00a..97666b3 100644
  }
 -EXPORT_SYMBOL_GPL(fuse_dax_cancel_work);
 diff --git a/dev.c b/dev.c
-index 7ec6039..5f39c57 100644
+index 10bb1f0..2b5f47d 100644
 --- a/dev.c
 +++ b/dev.c
 @@ -27,8 +27,6 @@
@@ -86,7 +86,7 @@ index 7ec6039..5f39c57 100644
  
  static int fuse_simple_notify_reply(struct fuse_mount *fm,
  				    struct fuse_args *args, u64 unique)
-@@ -2074,6 +2065,10 @@ static int fuse_notify_resend(struct fuse_conn *fc)
+@@ -2075,6 +2066,10 @@ static int fuse_notify_resend(struct fuse_conn *fc)
   */
  static int fuse_notify_inc_epoch(struct fuse_conn *fc)
  {
@@ -97,7 +97,7 @@ index 7ec6039..5f39c57 100644
  	atomic_inc(&fc->epoch);
  	if (inval_wq)
  		schedule_work(&fc->epoch_work);
-@@ -2549,7 +2544,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
+@@ -2550,7 +2545,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
  		spin_unlock(&fc->lock);
  	}
  }
@@ -105,7 +105,7 @@ index 7ec6039..5f39c57 100644
  
  void fuse_wait_aborted(struct fuse_conn *fc)
  {
-@@ -2587,7 +2581,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
+@@ -2588,7 +2582,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
  	}
  	return 0;
  }
@@ -113,7 +113,7 @@ index 7ec6039..5f39c57 100644
  
  static int fuse_dev_fasync(int fd, struct file *file, int on)
  {
-@@ -2745,7 +2738,6 @@ const struct file_operations fuse_dev_operations = {
+@@ -2746,7 +2739,6 @@ const struct file_operations fuse_dev_operations = {
  	.show_fdinfo	= fuse_dev_show_fdinfo,
  #endif
  };
@@ -121,7 +121,7 @@ index 7ec6039..5f39c57 100644
  
  static struct miscdevice fuse_miscdevice = {
  	.minor = FUSE_MINOR,
-@@ -2762,20 +2754,12 @@ int __init fuse_dev_init(void)
+@@ -2763,20 +2755,12 @@ int __init fuse_dev_init(void)
  	if (!fuse_req_cachep)
  		goto out;
  
@@ -143,7 +143,7 @@ index 7ec6039..5f39c57 100644
  	kmem_cache_destroy(fuse_req_cachep);
  }
 diff --git a/dir.c b/dir.c
-index c4f2afd..1b7a049 100644
+index 49d1ff5..0b5707a 100644
 --- a/dir.c
 +++ b/dir.c
 @@ -325,7 +325,10 @@ void fuse_invalidate_attr(struct inode *inode)
@@ -290,7 +290,7 @@ index c4f2afd..1b7a049 100644
  	err = -ENOENT;
  	dir = d_find_alias(parent);
 diff --git a/file.c b/file.c
-index 976c0ca..1f70e89 100644
+index 7ec7521..e8fc098 100644
 --- a/file.c
 +++ b/file.c
 @@ -23,12 +23,82 @@
@@ -490,7 +490,7 @@ index 976c0ca..1f70e89 100644
  
  /*
   * Scramble the ID space with XTEA, so that the value of the files_struct
-@@ -1752,7 +1848,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
+@@ -1776,7 +1872,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
  
  	return res > 0 ? res : err;
  }
@@ -498,7 +498,7 @@ index 976c0ca..1f70e89 100644
  
  static ssize_t __fuse_direct_read(struct fuse_io_priv *io,
  				  struct iov_iter *iter,
-@@ -2774,7 +2869,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
+@@ -2801,7 +2896,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
  	}
  	return EPOLLERR;
  }
@@ -1029,7 +1029,7 @@ index 1b04b17..1554299 100644
  		return -ENOMEM;
  
 diff --git a/virtio_fs.c b/virtio_fs.c
-index 62ed14d..5e8016a 100644
+index e1944ff..d465743 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -27,6 +27,8 @@
@@ -1084,7 +1084,7 @@ index 62ed14d..5e8016a 100644
  	WARN_ON(fsvq->in_flight < 0);
  
  	/* Wait for in flight requests to finish.*/
-@@ -642,7 +671,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -639,7 +668,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  	struct scatterlist sg;
  	struct virtqueue *vq;
  	int ret = 0;
@@ -1093,7 +1093,7 @@ index 62ed14d..5e8016a 100644
  	struct virtio_fs_forget_req *req = &forget->req;
  
  	spin_lock(&fsvq->lock);
-@@ -679,7 +708,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -676,7 +705,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  
  	if (!in_flight)
  		inc_in_flight_req(fsvq);
@@ -1105,7 +1105,7 @@ index 62ed14d..5e8016a 100644
  	spin_unlock(&fsvq->lock);
  
  	if (notify)
-@@ -1010,6 +1042,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
+@@ -1058,6 +1090,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
  	INIT_LIST_HEAD(&fsvq->end_reqs);
  	init_completion(&fsvq->in_flight_zero);
  
@@ -1113,7 +1113,7 @@ index 62ed14d..5e8016a 100644
  	if (vq_type == VQ_REQUEST) {
  		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
  		INIT_WORK(&fsvq->dispatch_work,
-@@ -1465,6 +1498,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
+@@ -1513,6 +1546,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
  	return total_sgs;
  }
  
@@ -1132,7 +1132,7 @@ index 62ed14d..5e8016a 100644
  /* Add a request to a virtqueue and kick the device */
  static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
  				 struct fuse_req *req, bool in_flight,
-@@ -1551,7 +1596,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+@@ -1599,7 +1644,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
  
  	if (!in_flight)
  		inc_in_flight_req(fsvq);
@@ -1148,7 +1148,7 @@ index 62ed14d..5e8016a 100644
  
  	spin_unlock(&fsvq->lock);
  
-@@ -2187,10 +2239,16 @@ static int __init virtio_fs_init(void)
+@@ -2239,10 +2291,16 @@ static int __init virtio_fs_init(void)
  {
  	int ret;
  
@@ -1166,7 +1166,7 @@ index 62ed14d..5e8016a 100644
  	ret = register_virtio_driver(&virtio_fs_driver);
  	if (ret < 0)
  		goto sysfs_exit;
-@@ -2211,6 +2269,7 @@ unregister_virtio_driver:
+@@ -2263,6 +2321,7 @@ unregister_virtio_driver:
  	unregister_virtio_driver(&virtio_fs_driver);
  sysfs_exit:
  	virtio_fs_sysfs_exit();
@@ -1174,7 +1174,7 @@ index 62ed14d..5e8016a 100644
  	return ret;
  }
  module_init(virtio_fs_init);
-@@ -2221,6 +2280,7 @@ static void __exit virtio_fs_exit(void)
+@@ -2273,6 +2332,7 @@ static void __exit virtio_fs_exit(void)
  	unregister_filesystem(&virtio_fs_type);
  	unregister_virtio_driver(&virtio_fs_driver);
  	virtio_fs_sysfs_exit();
