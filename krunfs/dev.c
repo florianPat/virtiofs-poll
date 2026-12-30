@@ -2065,6 +2065,7 @@ static int fuse_notify_resend(struct fuse_conn *fc)
  */
 static int fuse_notify_inc_epoch(struct fuse_conn *fc)
 {
+	WRITE_ONCE(fc->epoch_version, atomic64_inc_return(&fc->attr_version));
 	atomic_inc(&fc->epoch);
 	if (inval_wq)
 		schedule_work(&fc->epoch_work);

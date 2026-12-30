@@ -257,6 +257,13 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
 	attr->mtimensec = min_t(u32, attr->mtimensec, NSEC_PER_SEC - 1);
 	attr->ctimensec = min_t(u32, attr->ctimensec, NSEC_PER_SEC - 1);
 
+	/*
+	 * Writes on the host can keep the mtime. Usually an event reports them, but if it got lost,
+	 * this is all that tells the next check after the epoch change.
+	 */
+	if (inode_get_ctime_sec(inode) != attr->ctime || inode_get_ctime_nsec(inode) != attr->ctimensec)
+		set_bit(FUSE_I_CTIME_MOVED, &fi->state);
+
 	inode_set_atime(inode, attr->atime, attr->atimensec);
 	/* mtime from server may be stale due to local buffered write */
 	if (!(cache_mask & STATX_MTIME)) {
@@ -331,6 +338,8 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	u32 cache_mask;
 	loff_t oldsize;
 	struct timespec64 old_mtime;
+	u64 epoch_version = READ_ONCE(fc->epoch_version);
+	bool lost_change, unchecked;
 
 	spin_lock(&fi->lock);
 	/*
@@ -353,13 +362,23 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 
 	if ((attr_version != 0 && fi->attr_version > attr_version) ||
 	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
+		/* The newer ones may still have been requested before the epoch changed. */
+		unchecked = fi->checked_version < epoch_version;
+		if (unchecked)
+			fuse_invalidate_attr(inode);
 		spin_unlock(&fi->lock);
+		if (unchecked)
+			invalidate_inode_pages2(inode->i_mapping);
 		return;
 	}
 
 	old_mtime = inode_get_mtime(inode);
 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
 				      evict_ctr);
+	lost_change = fi->checked_version < epoch_version &&
+		      test_and_clear_bit(FUSE_I_CTIME_MOVED, &fi->state);
+	if (attr_version >= epoch_version)
+		fi->checked_version = epoch_version;
 
 	oldsize = inode->i_size;
 	/*
@@ -392,8 +411,10 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 				inval = true;
 		}
 
-		if (inval)
+		if (inval || lost_change)
 			invalidate_inode_pages2(inode->i_mapping);
+	} else if (lost_change && S_ISDIR(inode->i_mode)) {
+		invalidate_inode_pages2(inode->i_mapping);
 	}
 
 	if (IS_ENABLED(CONFIG_FUSE_DAX))
@@ -571,6 +592,12 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 		krunfs_dir_incomplete(inode);
 	fuse_invalidate_attr(inode);
 	forget_all_cached_acls(inode);
+	/*
+	 * libkrun invalidates one byte of a directory after an epoch change: check it, and keep the
+	 * listing if the times are the same. Other FUSE clients drop the whole listing for that.
+	 */
+	if (S_ISDIR(inode->i_mode) && len == 1 && (krunfs_fast & 128))
+		offset = -1;
 	if (offset >= 0) {
 		pg_start = offset >> PAGE_SHIFT;
 		if (len <= 0)

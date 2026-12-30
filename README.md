@@ -23,7 +23,7 @@ Install in the guest with DKMS (needs `dkms` and `linux-headers-$(uname -r)`), t
 replaces the `virtiofs` module; the `fuse` built into the kernel stays untouched for everything else. The build takes
 it where it can and otherwise the transport above alone.
 
-`/sys/module/virtiofs/parameters/fast` is a bit mask, default 95; 0 is the unchanged behaviour:
+`/sys/module/virtiofs/parameters/fast` is a bit mask, default 223; 0 is the unchanged behaviour:
 
 | Bit | Saves | Note |
 |---|---|---|
@@ -33,6 +33,7 @@ it where it can and otherwise the transport above alone.
 | 8 | LOOKUP for mkdir of a directory that is known to exist | a name the Mac just deleted is noticed after about 20 ms |
 | 16 | LOOKUP of missing names in a directory this guest made | names that may differ only in case still go to the Mac |
 | 64 | waking the host for FORGET | sent with the next request, or after 4 ms |
+| 128 | reading everything again after the Mac lost file events | names are looked up again; pages and listings stay if mtime, ctime and size are the same |
 
 
 ### Kernel updates

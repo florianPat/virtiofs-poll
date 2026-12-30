@@ -400,16 +400,21 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
 	struct fuse_conn *fc;
 	struct fuse_inode *fi;
 	struct fuse_dentry *fd = entry->d_fsdata;
+	int epoch;
+	bool old;
 	int ret;
 
 	fc = get_fuse_conn_super(dir->i_sb);
-	if (fd->epoch < atomic_read(&fc->epoch))
+	epoch = atomic_read(&fc->epoch);
+	old = fd->epoch < epoch;
+	/* Dropping the dentry would evict the inode and its pages; asking again keeps them. */
+	if (old && !(krunfs_fast & 128))
 		goto invalid;
 
 	inode = d_inode_rcu(entry);
 	if (inode && fuse_is_bad(inode))
 		goto invalid;
-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+	else if (old || time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
 		 (flags & (LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
 		 ((flags & LOOKUP_EXCL) && !(inode && (krunfs_fast & 8)))) {
 		struct fuse_entry_out outarg;
@@ -463,6 +468,7 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
 		fuse_change_attributes(inode, &outarg.attr, NULL,
 				       ATTR_TIMEOUT(&outarg),
 				       attr_version);
+		fuse_dentry_set_epoch(entry, epoch);
 		fuse_change_entry_timeout(entry, &outarg);
 	} else if (inode) {
 		fi = get_fuse_inode(inode);

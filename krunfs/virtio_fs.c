@@ -27,7 +27,7 @@
 #include "fuse_dev_i.h"
 
 static unsigned int poll_us;
-unsigned int krunfs_fast = 95;
+unsigned int krunfs_fast = 223;
 module_param_named(fast, krunfs_fast, uint, 0644);
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");

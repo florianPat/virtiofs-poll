@@ -20,7 +20,7 @@ index f6cf00a..97666b3 100644
  }
 -EXPORT_SYMBOL_GPL(fuse_dax_cancel_work);
 diff --git a/dev.c b/dev.c
-index 7ec6039..f0a25ea 100644
+index 7ec6039..2f632f4 100644
 --- a/dev.c
 +++ b/dev.c
 @@ -27,8 +27,6 @@
@@ -86,7 +86,15 @@ index 7ec6039..f0a25ea 100644
  
  static int fuse_simple_notify_reply(struct fuse_mount *fm,
  				    struct fuse_args *args, u64 unique)
-@@ -2549,7 +2540,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
+@@ -2074,6 +2065,7 @@ static int fuse_notify_resend(struct fuse_conn *fc)
+  */
+ static int fuse_notify_inc_epoch(struct fuse_conn *fc)
+ {
++	WRITE_ONCE(fc->epoch_version, atomic64_inc_return(&fc->attr_version));
+ 	atomic_inc(&fc->epoch);
+ 	if (inval_wq)
+ 		schedule_work(&fc->epoch_work);
+@@ -2549,7 +2541,6 @@ void fuse_abort_conn(struct fuse_conn *fc)
  		spin_unlock(&fc->lock);
  	}
  }
@@ -94,7 +102,7 @@ index 7ec6039..f0a25ea 100644
  
  void fuse_wait_aborted(struct fuse_conn *fc)
  {
-@@ -2587,7 +2577,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
+@@ -2587,7 +2578,6 @@ int fuse_dev_release(struct inode *inode, struct file *file)
  	}
  	return 0;
  }
@@ -102,7 +110,7 @@ index 7ec6039..f0a25ea 100644
  
  static int fuse_dev_fasync(int fd, struct file *file, int on)
  {
-@@ -2745,7 +2734,6 @@ const struct file_operations fuse_dev_operations = {
+@@ -2745,7 +2735,6 @@ const struct file_operations fuse_dev_operations = {
  	.show_fdinfo	= fuse_dev_show_fdinfo,
  #endif
  };
@@ -110,7 +118,7 @@ index 7ec6039..f0a25ea 100644
  
  static struct miscdevice fuse_miscdevice = {
  	.minor = FUSE_MINOR,
-@@ -2762,20 +2750,12 @@ int __init fuse_dev_init(void)
+@@ -2762,20 +2751,12 @@ int __init fuse_dev_init(void)
  	if (!fuse_req_cachep)
  		goto out;
  
@@ -132,7 +140,7 @@ index 7ec6039..f0a25ea 100644
  	kmem_cache_destroy(fuse_req_cachep);
  }
 diff --git a/dir.c b/dir.c
-index c4f2afd..e884305 100644
+index c4f2afd..1b7a049 100644
 --- a/dir.c
 +++ b/dir.c
 @@ -325,7 +325,10 @@ void fuse_invalidate_attr(struct inode *inode)
@@ -147,17 +155,42 @@ index c4f2afd..e884305 100644
  	inode_maybe_inc_iversion(dir, false);
  }
  
-@@ -407,7 +410,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+@@ -397,17 +400,23 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 	struct fuse_conn *fc;
+ 	struct fuse_inode *fi;
+ 	struct fuse_dentry *fd = entry->d_fsdata;
++	int epoch;
++	bool old;
+ 	int ret;
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
+-	if (fd->epoch < atomic_read(&fc->epoch))
++	epoch = atomic_read(&fc->epoch);
++	old = fd->epoch < epoch;
++	/* Dropping the dentry would evict the inode and its pages; asking again keeps them. */
++	if (old && !(krunfs_fast & 128))
+ 		goto invalid;
+ 
+ 	inode = d_inode_rcu(entry);
  	if (inode && fuse_is_bad(inode))
  		goto invalid;
- 	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
 -		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
++	else if (old || time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
 +		 (flags & (LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
 +		 ((flags & LOOKUP_EXCL) && !(inode && (krunfs_fast & 8)))) {
  		struct fuse_entry_out outarg;
  		FUSE_ARGS(args);
  		struct fuse_forget_link *forget;
-@@ -537,7 +541,14 @@ static struct vfsmount *fuse_dentry_automount(struct path *path)
+@@ -459,6 +468,7 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
++		fuse_dentry_set_epoch(entry, epoch);
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+@@ -537,7 +547,14 @@ static struct vfsmount *fuse_dentry_automount(struct path *path)
  	return mnt;
  }
  
@@ -172,7 +205,7 @@ index c4f2afd..e884305 100644
  	.d_revalidate	= fuse_dentry_revalidate,
  	.d_delete	= fuse_dentry_delete,
  	.d_init		= fuse_dentry_init,
-@@ -631,6 +642,14 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+@@ -631,6 +648,14 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
  	fc = get_fuse_conn_super(dir->i_sb);
  	epoch = atomic_read(&fc->epoch);
  
@@ -187,7 +220,7 @@ index c4f2afd..e884305 100644
  	locked = fuse_lock_inode(dir);
  	err = fuse_lookup_name(dir->i_sb, get_node_id(dir), &entry->d_name,
  			       &outarg, &inode);
-@@ -930,6 +949,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+@@ -930,6 +955,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
  	return err;
  
  out_free_ff:
@@ -195,7 +228,7 @@ index c4f2afd..e884305 100644
  	fuse_file_free(ff);
  out_put_forget_req:
  	kfree(forget);
-@@ -950,6 +970,17 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+@@ -950,6 +976,17 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
  	if (fuse_is_bad(dir))
  		return -EIO;
  
@@ -213,7 +246,7 @@ index c4f2afd..e884305 100644
  	if (d_in_lookup(entry)) {
  		struct dentry *res = fuse_lookup(dir, entry, 0);
  		if (res || d_really_is_positive(entry))
-@@ -1034,6 +1065,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+@@ -1034,6 +1071,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
  	}
  	kfree(forget);
  
@@ -222,7 +255,7 @@ index c4f2afd..e884305 100644
  	d_drop(entry);
  	d = d_splice_alias(inode, entry);
  	if (IS_ERR(d))
-@@ -1046,10 +1079,12 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+@@ -1046,10 +1085,12 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
  		fuse_dentry_set_epoch(entry, epoch);
  		fuse_change_entry_timeout(entry, &outarg);
  	}
@@ -235,7 +268,7 @@ index c4f2afd..e884305 100644
  	if (err == -EEXIST)
  		fuse_invalidate_entry(entry);
  	kfree(forget);
-@@ -1280,6 +1315,9 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
+@@ -1280,6 +1321,9 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
  		if (flags & RENAME_EXCHANGE)
  			fuse_update_ctime(d_inode(newent));
  
@@ -245,7 +278,7 @@ index c4f2afd..e884305 100644
  		fuse_dir_changed(olddir);
  		if (olddir != newdir)
  			fuse_dir_changed(newdir);
-@@ -1607,6 +1645,7 @@ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
+@@ -1607,6 +1651,7 @@ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
  	inode_lock_nested(parent, I_MUTEX_PARENT);
  	if (!S_ISDIR(parent->i_mode))
  		goto unlock;
@@ -290,7 +323,7 @@ index 976c0ca..c0591f6 100644
  /*
   * This is called from fuse_handle_notify() on FUSE_NOTIFY_POLL and
 diff --git a/fuse_i.h b/fuse_i.h
-index 338ebfa..8ac8233 100644
+index 338ebfa..5361f77 100644
 --- a/fuse_i.h
 +++ b/fuse_i.h
 @@ -14,6 +14,9 @@
@@ -317,7 +350,17 @@ index 338ebfa..8ac8233 100644
  /** FUSE inode */
  struct fuse_inode {
  	/** Inode data */
-@@ -198,6 +208,18 @@ struct fuse_inode {
+@@ -148,6 +158,9 @@ struct fuse_inode {
+ 	/** Version of last attribute change */
+ 	u64 attr_version;
+ 
++	/** The fc->epoch_version these attributes and pages were last checked for */
++	u64 checked_version;
++
+ 	union {
+ 		/* read/write io cache (regular file only) */
+ 		struct {
+@@ -198,6 +211,18 @@ struct fuse_inode {
  	};
  
  	/** Miscellaneous bits describing inode state */
@@ -336,7 +379,26 @@ index 338ebfa..8ac8233 100644
  	unsigned long state;
  
  	/** Lock for serializing lookup and readdir for back compatibility*/
-@@ -1007,6 +1029,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
+@@ -245,6 +270,8 @@ enum {
+ 	 * or the fuse server has an exclusive "lease" on distributed fs
+ 	 */
+ 	FUSE_I_EXCLUSIVE,
++	/* The ctime moved since the pages were last checked for an epoch */
++	FUSE_I_CTIME_MOVED,
+ };
+ 
+ struct fuse_conn;
+@@ -895,6 +922,9 @@ struct fuse_conn {
+ 	/** Version counter for attribute changes */
+ 	atomic64_t attr_version;
+ 
++	/** attr_version when the epoch last changed */
++	u64 epoch_version;
++
+ 	/** Version counter for evict inode */
+ 	atomic64_t evict_ctr;
+ 
+@@ -1007,6 +1037,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
  	return container_of(inode, struct fuse_inode, inode);
  }
  
@@ -402,7 +464,7 @@ index 338ebfa..8ac8233 100644
  static inline u64 get_node_id(struct inode *inode)
  {
  	return get_fuse_inode(inode)->nodeid;
-@@ -1194,6 +1275,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
+@@ -1194,6 +1283,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
   * Initialize the client device
   */
  int fuse_dev_init(void);
@@ -424,7 +486,7 @@ index bbe9ddd..70776ab 100644
  #if !defined(_TRACE_FUSE_H) || defined(TRACE_HEADER_MULTI_READ)
  #define _TRACE_FUSE_H
 diff --git a/inode.c b/inode.c
-index f13f332..9d9e855 100644
+index f13f332..493cbec 100644
 --- a/inode.c
 +++ b/inode.c
 @@ -28,9 +28,6 @@
@@ -437,7 +499,66 @@ index f13f332..9d9e855 100644
  
  static struct kmem_cache *fuse_inode_cachep;
  struct list_head fuse_conn_list;
-@@ -570,6 +567,8 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
+@@ -260,6 +257,13 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 	attr->mtimensec = min_t(u32, attr->mtimensec, NSEC_PER_SEC - 1);
+ 	attr->ctimensec = min_t(u32, attr->ctimensec, NSEC_PER_SEC - 1);
+ 
++	/*
++	 * Writes on the host can keep the mtime. Usually an event reports them, but if it got lost,
++	 * this is all that tells the next check after the epoch change.
++	 */
++	if (inode_get_ctime_sec(inode) != attr->ctime || inode_get_ctime_nsec(inode) != attr->ctimensec)
++		set_bit(FUSE_I_CTIME_MOVED, &fi->state);
++
+ 	inode_set_atime(inode, attr->atime, attr->atimensec);
+ 	/* mtime from server may be stale due to local buffered write */
+ 	if (!(cache_mask & STATX_MTIME)) {
+@@ -334,6 +338,8 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 	u32 cache_mask;
+ 	loff_t oldsize;
+ 	struct timespec64 old_mtime;
++	u64 epoch_version = READ_ONCE(fc->epoch_version);
++	bool lost_change, unchecked;
+ 
+ 	spin_lock(&fi->lock);
+ 	/*
+@@ -356,13 +362,23 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 
+ 	if ((attr_version != 0 && fi->attr_version > attr_version) ||
+ 	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
++		/* The newer ones may still have been requested before the epoch changed. */
++		unchecked = fi->checked_version < epoch_version;
++		if (unchecked)
++			fuse_invalidate_attr(inode);
+ 		spin_unlock(&fi->lock);
++		if (unchecked)
++			invalidate_inode_pages2(inode->i_mapping);
+ 		return;
+ 	}
+ 
+ 	old_mtime = inode_get_mtime(inode);
+ 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
+ 				      evict_ctr);
++	lost_change = fi->checked_version < epoch_version &&
++		      test_and_clear_bit(FUSE_I_CTIME_MOVED, &fi->state);
++	if (attr_version >= epoch_version)
++		fi->checked_version = epoch_version;
+ 
+ 	oldsize = inode->i_size;
+ 	/*
+@@ -395,8 +411,10 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 				inval = true;
+ 		}
+ 
+-		if (inval)
++		if (inval || lost_change)
+ 			invalidate_inode_pages2(inode->i_mapping);
++	} else if (lost_change && S_ISDIR(inode->i_mode)) {
++		invalidate_inode_pages2(inode->i_mapping);
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_FUSE_DAX))
+@@ -570,8 +588,16 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
  	fi->attr_version = atomic64_inc_return(&fc->attr_version);
  	spin_unlock(&fi->lock);
  
@@ -445,8 +566,16 @@ index f13f332..9d9e855 100644
 +		krunfs_dir_incomplete(inode);
  	fuse_invalidate_attr(inode);
  	forget_all_cached_acls(inode);
++	/*
++	 * libkrun invalidates one byte of a directory after an epoch change: check it, and keep the
++	 * listing if the times are the same. Other FUSE clients drop the whole listing for that.
++	 */
++	if (S_ISDIR(inode->i_mode) && len == 1 && (krunfs_fast & 128))
++		offset = -1;
  	if (offset >= 0) {
-@@ -1008,7 +1007,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
+ 		pg_start = offset >> PAGE_SHIFT;
+ 		if (len <= 0)
+@@ -1008,7 +1034,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
  	list_add(&fm->fc_entry, &fc->mounts);
  	fm->fc = fc;
  }
@@ -454,7 +583,7 @@ index f13f332..9d9e855 100644
  
  static void delayed_release(struct rcu_head *p)
  {
-@@ -1045,14 +1043,12 @@ void fuse_conn_put(struct fuse_conn *fc)
+@@ -1045,14 +1070,12 @@ void fuse_conn_put(struct fuse_conn *fc)
  		fuse_backing_files_free(fc);
  	call_rcu(&fc->rcu, delayed_release);
  }
@@ -469,7 +598,7 @@ index f13f332..9d9e855 100644
  
  static struct inode *fuse_get_root_inode(struct super_block *sb, unsigned int mode)
  {
-@@ -1565,14 +1561,12 @@ int fuse_send_init(struct fuse_mount *fm)
+@@ -1565,14 +1588,12 @@ int fuse_send_init(struct fuse_mount *fm)
  		return -ENOTCONN;
  	return 0;
  }
@@ -484,7 +613,7 @@ index f13f332..9d9e855 100644
  
  static int fuse_bdi_init(struct fuse_conn *fc, struct super_block *sb)
  {
-@@ -1632,7 +1626,6 @@ struct fuse_dev *fuse_dev_alloc(void)
+@@ -1632,7 +1653,6 @@ struct fuse_dev *fuse_dev_alloc(void)
  
  	return fud;
  }
@@ -492,7 +621,7 @@ index f13f332..9d9e855 100644
  
  void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
  {
-@@ -1641,7 +1634,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
+@@ -1641,7 +1661,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
  	list_add_tail(&fud->entry, &fc->devices);
  	spin_unlock(&fc->lock);
  }
@@ -500,7 +629,7 @@ index f13f332..9d9e855 100644
  
  struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
  {
-@@ -1654,7 +1646,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
+@@ -1654,7 +1673,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
  	fuse_dev_install(fud, fc);
  	return fud;
  }
@@ -508,7 +637,7 @@ index f13f332..9d9e855 100644
  
  void fuse_dev_free(struct fuse_dev *fud)
  {
-@@ -1670,7 +1661,6 @@ void fuse_dev_free(struct fuse_dev *fud)
+@@ -1670,7 +1688,6 @@ void fuse_dev_free(struct fuse_dev *fud)
  	kfree(fud->pq.processing);
  	kfree(fud);
  }
@@ -516,7 +645,7 @@ index f13f332..9d9e855 100644
  
  static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
  				      const struct fuse_inode *fi)
-@@ -1820,7 +1810,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
+@@ -1820,7 +1837,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
  	fsc->ops = &fuse_context_submount_ops;
  	return 0;
  }
@@ -524,7 +653,7 @@ index f13f332..9d9e855 100644
  
  int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
  {
-@@ -1927,7 +1916,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
+@@ -1927,7 +1943,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
   err:
  	return err;
  }
@@ -532,7 +661,7 @@ index f13f332..9d9e855 100644
  
  static int fuse_fill_super(struct super_block *sb, struct fs_context *fsc)
  {
-@@ -2082,7 +2070,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
+@@ -2082,7 +2097,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
  
  	return last;
  }
@@ -540,7 +669,7 @@ index f13f332..9d9e855 100644
  
  void fuse_conn_destroy(struct fuse_mount *fm)
  {
-@@ -2101,7 +2088,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
+@@ -2101,7 +2115,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
  		mutex_unlock(&fuse_mutex);
  	}
  }
@@ -548,7 +677,7 @@ index f13f332..9d9e855 100644
  
  static void fuse_sb_destroy(struct super_block *sb)
  {
-@@ -2120,7 +2106,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
+@@ -2120,7 +2133,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
  	fuse_conn_put(fm->fc);
  	kfree_rcu(fm, rcu);
  }
@@ -556,7 +685,7 @@ index f13f332..9d9e855 100644
  
  static void fuse_kill_sb_anon(struct super_block *sb)
  {
-@@ -2137,7 +2122,6 @@ static struct file_system_type fuse_fs_type = {
+@@ -2137,7 +2149,6 @@ static struct file_system_type fuse_fs_type = {
  	.parameters	= fuse_fs_parameters,
  	.kill_sb	= fuse_kill_sb_anon,
  };
@@ -564,7 +693,7 @@ index f13f332..9d9e855 100644
  
  #ifdef CONFIG_BLOCK
  static void fuse_kill_sb_blk(struct super_block *sb)
-@@ -2155,7 +2139,6 @@ static struct file_system_type fuseblk_fs_type = {
+@@ -2155,7 +2166,6 @@ static struct file_system_type fuseblk_fs_type = {
  	.kill_sb	= fuse_kill_sb_blk,
  	.fs_flags	= FS_REQUIRES_DEV | FS_HAS_SUBTYPE | FS_ALLOW_IDMAP,
  };
@@ -572,7 +701,7 @@ index f13f332..9d9e855 100644
  
  static inline int register_fuseblk(void)
  {
-@@ -2264,57 +2247,30 @@ static void fuse_sysfs_cleanup(void)
+@@ -2264,57 +2274,30 @@ static void fuse_sysfs_cleanup(void)
  	kobject_put(fuse_kobj);
  }
  
@@ -657,14 +786,14 @@ index fdc175e..4ca4762 100644
  long fuse_ioctl_common(struct file *file, unsigned int cmd,
  		       unsigned long arg, unsigned int flags)
 diff --git a/virtio_fs.c b/virtio_fs.c
-index 62ed14d..1a69e4f 100644
+index 62ed14d..1da27d1 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -27,6 +27,8 @@
  #include "fuse_dev_i.h"
  
  static unsigned int poll_us;
-+unsigned int krunfs_fast = 95;
++unsigned int krunfs_fast = 223;
 +module_param_named(fast, krunfs_fast, uint, 0644);
  module_param(poll_us, uint, 0644);
  MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");

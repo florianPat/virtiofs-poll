@@ -158,6 +158,9 @@ struct fuse_inode {
 	/** Version of last attribute change */
 	u64 attr_version;
 
+	/** The fc->epoch_version these attributes and pages were last checked for */
+	u64 checked_version;
+
 	union {
 		/* read/write io cache (regular file only) */
 		struct {
@@ -267,6 +270,8 @@ enum {
 	 * or the fuse server has an exclusive "lease" on distributed fs
 	 */
 	FUSE_I_EXCLUSIVE,
+	/* The ctime moved since the pages were last checked for an epoch */
+	FUSE_I_CTIME_MOVED,
 };
 
 struct fuse_conn;
@@ -916,6 +921,9 @@ struct fuse_conn {
 
 	/** Version counter for attribute changes */
 	atomic64_t attr_version;
+
+	/** attr_version when the epoch last changed */
+	u64 epoch_version;
 
 	/** Version counter for evict inode */
 	atomic64_t evict_ctr;
