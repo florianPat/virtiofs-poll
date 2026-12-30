@@ -23,7 +23,7 @@ Install in the guest with DKMS (needs `dkms` and `linux-headers-$(uname -r)`), t
 replaces the `virtiofs` module; the `fuse` built into the kernel stays untouched for everything else. The build takes
 it where it can and otherwise the transport above alone.
 
-`/sys/module/virtiofs/parameters/fast` is a bit mask, default 991; 0 is the unchanged behaviour:
+`/sys/module/virtiofs/parameters/fast` is a bit mask, default 2015; 0 is the unchanged behaviour:
 
 | Bit | Saves | Note |
 |---|---|---|
@@ -36,6 +36,7 @@ it where it can and otherwise the transport above alone.
 | 128 | reading everything again after the Mac lost file events | names are looked up again; pages and listings stay if mtime, ctime and size are the same |
 | 256 | READ of a file up to 32 KiB that is not cached | its contents come with the reply to OPEN; needs a libkrun that knows the flag |
 | 512 | waking the host for RELEASE of a file opened for reading | sent with the next request, or after 4 ms, at most 4 at a time |
+| 1024 | READDIR after the last entry of a directory | needs a libkrun that marks the last entry |
 
 
 ### Kernel updates

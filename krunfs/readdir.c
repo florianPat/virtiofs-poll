@@ -14,6 +14,9 @@
 #include <linux/highmem.h>
 #include <linux/vmalloc.h>
 
+/* The upper half of the offset libkrun gives the last entry of a directory. */
+#define KRUNFS_DIR_END 0x4b52554e
+
 static bool fuse_use_readdirplus(struct inode *dir, struct dir_context *ctx)
 {
 	struct fuse_conn *fc = get_fuse_conn(dir);
@@ -386,8 +389,17 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
 	size_t bufsize = clamp((unsigned int) ctx->count, PAGE_SIZE, fc->max_pages << PAGE_SHIFT);
 	u64 attr_version = 0, evict_ctr = 0;
 	bool locked;
-	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize);
+	struct page **pages;
 
+	if ((krunfs_fast & 1024) && ctx->pos >> 32 == KRUNFS_DIR_END) {
+		struct fuse_file *ff = file->private_data;
+
+		if (ff->open_flags & FOPEN_CACHE_DIR)
+			fuse_readdir_cache_end(file, ctx->pos);
+		return 0;
+	}
+
+	pages = fuse_readdir_alloc_buf(ap, &bufsize);
 	if (!pages)
 		return -ENOMEM;
 
