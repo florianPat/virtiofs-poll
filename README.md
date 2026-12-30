@@ -39,6 +39,9 @@ it where it can and otherwise the transport above alone.
 | 1024 | READDIR after the last entry of a directory | needs a libkrun that marks the last entry |
 
 
+Independent of the mask, every user sees all files as their own and counts as their owner, as on Docker Desktop. The
+host already answers with the uid that asks, but the guest caches the answer and would show it to everyone else.
+
 ### Kernel updates
 
 DKMS builds the module for every kernel apt installs. The private FUSE headers must match that kernel, so

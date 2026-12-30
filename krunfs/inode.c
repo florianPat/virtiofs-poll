@@ -298,13 +298,11 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
 		fi->cached_i_blkbits = inode->i_sb->s_blocksize_bits;
 
 	/*
-	 * Don't set the sticky bit in i_mode, unless we want the VFS
-	 * to check permissions.  This prevents failures due to the
-	 * check in may_delete().
+	 * Don't set the sticky bit in i_mode: may_delete() would compare
+	 * i_uid, which is whoever asked last.
 	 */
 	fi->orig_i_mode = inode->i_mode;
-	if (!fc->default_permissions)
-		inode->i_mode &= ~S_ISVTX;
+	inode->i_mode &= ~S_ISVTX;
 
 	fi->orig_ino = attr->ino;
 

@@ -1834,6 +1834,12 @@ static int fuse_permission(struct mnt_idmap *idmap,
 	}
 
 	if (fc->default_permissions) {
+		/* i_uid is whoever asked last; every user counts as the owner, see fuse_getattr(). */
+		int want = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
+
+		if (((inode->i_mode >> 6) & want) == want)
+			return 0;
+
 		err = generic_permission(idmap, inode, mask);
 
 		/* If permission is denied, try to refresh file
@@ -2201,8 +2207,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	bool fault_blocked = false;
 	u64 attr_version;
 
-	if (!fc->default_permissions)
-		attr->ia_valid |= ATTR_FORCE;
+	/* Every user counts as the owner; the host decides. */
+	attr->ia_valid |= ATTR_FORCE;
 
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
@@ -2432,6 +2438,7 @@ static int fuse_getattr(struct mnt_idmap *idmap,
 {
 	struct inode *inode = d_inode(path->dentry);
 	struct fuse_conn *fc = get_fuse_conn(inode);
+	int err;
 
 	if (fuse_is_bad(inode))
 		return -EIO;
@@ -2449,7 +2456,16 @@ static int fuse_getattr(struct mnt_idmap *idmap,
 		return -EACCES;
 	}
 
-	return fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
+	err = fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
+	if (!err) {
+		/*
+		 * The host answers with the uid and gid of the process that asks. The cached attributes are the answer
+		 * to someone else, for whom Git would then report "dubious ownership".
+		 */
+		stat->uid = current_fsuid();
+		stat->gid = current_fsgid();
+	}
+	return err;
 }
 
 static const struct inode_operations fuse_dir_inode_operations = {

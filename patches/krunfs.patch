@@ -143,7 +143,7 @@ index 10bb1f0..2b5f47d 100644
  	kmem_cache_destroy(fuse_req_cachep);
  }
 diff --git a/dir.c b/dir.c
-index 49d1ff5..0b5707a 100644
+index 49d1ff5..a3755bc 100644
 --- a/dir.c
 +++ b/dir.c
 @@ -325,7 +325,10 @@ void fuse_invalidate_attr(struct inode *inode)
@@ -289,6 +289,56 @@ index 49d1ff5..0b5707a 100644
  
  	err = -ENOENT;
  	dir = d_find_alias(parent);
+@@ -1789,6 +1834,12 @@ static int fuse_permission(struct mnt_idmap *idmap,
+ 	}
+ 
+ 	if (fc->default_permissions) {
++		/* i_uid is whoever asked last; every user counts as the owner, see fuse_getattr(). */
++		int want = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
++
++		if (((inode->i_mode >> 6) & want) == want)
++			return 0;
++
+ 		err = generic_permission(idmap, inode, mask);
+ 
+ 		/* If permission is denied, try to refresh file
+@@ -2156,8 +2207,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	bool fault_blocked = false;
+ 	u64 attr_version;
+ 
+-	if (!fc->default_permissions)
+-		attr->ia_valid |= ATTR_FORCE;
++	/* Every user counts as the owner; the host decides. */
++	attr->ia_valid |= ATTR_FORCE;
+ 
+ 	err = setattr_prepare(idmap, dentry, attr);
+ 	if (err)
+@@ -2387,6 +2438,7 @@ static int fuse_getattr(struct mnt_idmap *idmap,
+ {
+ 	struct inode *inode = d_inode(path->dentry);
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
++	int err;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -2404,7 +2456,16 @@ static int fuse_getattr(struct mnt_idmap *idmap,
+ 		return -EACCES;
+ 	}
+ 
+-	return fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	err = fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	if (!err) {
++		/*
++		 * The host answers with the uid and gid of the process that asks. The cached attributes are the answer
++		 * to someone else, for whom Git would then report "dubious ownership".
++		 */
++		stat->uid = current_fsuid();
++		stat->gid = current_fsgid();
++	}
++	return err;
+ }
+ 
+ static const struct inode_operations fuse_dir_inode_operations = {
 diff --git a/file.c b/file.c
 index 7ec7521..e8fc098 100644
 --- a/file.c
@@ -683,7 +733,7 @@ index bbe9ddd..70776ab 100644
  #if !defined(_TRACE_FUSE_H) || defined(TRACE_HEADER_MULTI_READ)
  #define _TRACE_FUSE_H
 diff --git a/inode.c b/inode.c
-index f13f332..b7577e5 100644
+index f13f332..5d5fd66 100644
 --- a/inode.c
 +++ b/inode.c
 @@ -28,9 +28,6 @@
@@ -710,7 +760,24 @@ index f13f332..b7577e5 100644
  	inode_set_atime(inode, attr->atime, attr->atimensec);
  	/* mtime from server may be stale due to local buffered write */
  	if (!(cache_mask & STATX_MTIME)) {
-@@ -334,6 +338,8 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+@@ -294,13 +298,11 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 		fi->cached_i_blkbits = inode->i_sb->s_blocksize_bits;
+ 
+ 	/*
+-	 * Don't set the sticky bit in i_mode, unless we want the VFS
+-	 * to check permissions.  This prevents failures due to the
+-	 * check in may_delete().
++	 * Don't set the sticky bit in i_mode: may_delete() would compare
++	 * i_uid, which is whoever asked last.
+ 	 */
+ 	fi->orig_i_mode = inode->i_mode;
+-	if (!fc->default_permissions)
+-		inode->i_mode &= ~S_ISVTX;
++	inode->i_mode &= ~S_ISVTX;
+ 
+ 	fi->orig_ino = attr->ino;
+ 
+@@ -334,6 +336,8 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
  	u32 cache_mask;
  	loff_t oldsize;
  	struct timespec64 old_mtime;
@@ -719,7 +786,7 @@ index f13f332..b7577e5 100644
  
  	spin_lock(&fi->lock);
  	/*
-@@ -356,13 +362,23 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+@@ -356,13 +360,23 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
  
  	if ((attr_version != 0 && fi->attr_version > attr_version) ||
  	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
@@ -743,7 +810,7 @@ index f13f332..b7577e5 100644
  
  	oldsize = inode->i_size;
  	/*
-@@ -395,8 +411,10 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+@@ -395,8 +409,10 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
  				inval = true;
  		}
  
@@ -755,7 +822,7 @@ index f13f332..b7577e5 100644
  	}
  
  	if (IS_ENABLED(CONFIG_FUSE_DAX))
-@@ -562,6 +580,12 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
+@@ -562,6 +578,12 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
  	pgoff_t pg_end;
  
  	inode = fuse_ilookup(fc, nodeid, NULL);
@@ -768,7 +835,7 @@ index f13f332..b7577e5 100644
  	if (!inode)
  		return -ENOENT;
  
-@@ -570,8 +594,16 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
+@@ -570,8 +592,16 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
  	fi->attr_version = atomic64_inc_return(&fc->attr_version);
  	spin_unlock(&fi->lock);
  
@@ -785,7 +852,7 @@ index f13f332..b7577e5 100644
  	if (offset >= 0) {
  		pg_start = offset >> PAGE_SHIFT;
  		if (len <= 0)
-@@ -1008,7 +1040,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
+@@ -1008,7 +1038,6 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
  	list_add(&fm->fc_entry, &fc->mounts);
  	fm->fc = fc;
  }
@@ -793,7 +860,7 @@ index f13f332..b7577e5 100644
  
  static void delayed_release(struct rcu_head *p)
  {
-@@ -1045,14 +1076,12 @@ void fuse_conn_put(struct fuse_conn *fc)
+@@ -1045,14 +1074,12 @@ void fuse_conn_put(struct fuse_conn *fc)
  		fuse_backing_files_free(fc);
  	call_rcu(&fc->rcu, delayed_release);
  }
@@ -808,7 +875,7 @@ index f13f332..b7577e5 100644
  
  static struct inode *fuse_get_root_inode(struct super_block *sb, unsigned int mode)
  {
-@@ -1565,14 +1594,12 @@ int fuse_send_init(struct fuse_mount *fm)
+@@ -1565,14 +1592,12 @@ int fuse_send_init(struct fuse_mount *fm)
  		return -ENOTCONN;
  	return 0;
  }
@@ -823,7 +890,7 @@ index f13f332..b7577e5 100644
  
  static int fuse_bdi_init(struct fuse_conn *fc, struct super_block *sb)
  {
-@@ -1632,7 +1659,6 @@ struct fuse_dev *fuse_dev_alloc(void)
+@@ -1632,7 +1657,6 @@ struct fuse_dev *fuse_dev_alloc(void)
  
  	return fud;
  }
@@ -831,7 +898,7 @@ index f13f332..b7577e5 100644
  
  void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
  {
-@@ -1641,7 +1667,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
+@@ -1641,7 +1665,6 @@ void fuse_dev_install(struct fuse_dev *fud, struct fuse_conn *fc)
  	list_add_tail(&fud->entry, &fc->devices);
  	spin_unlock(&fc->lock);
  }
@@ -839,7 +906,7 @@ index f13f332..b7577e5 100644
  
  struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
  {
-@@ -1654,7 +1679,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
+@@ -1654,7 +1677,6 @@ struct fuse_dev *fuse_dev_alloc_install(struct fuse_conn *fc)
  	fuse_dev_install(fud, fc);
  	return fud;
  }
@@ -847,7 +914,7 @@ index f13f332..b7577e5 100644
  
  void fuse_dev_free(struct fuse_dev *fud)
  {
-@@ -1670,7 +1694,6 @@ void fuse_dev_free(struct fuse_dev *fud)
+@@ -1670,7 +1692,6 @@ void fuse_dev_free(struct fuse_dev *fud)
  	kfree(fud->pq.processing);
  	kfree(fud);
  }
@@ -855,7 +922,7 @@ index f13f332..b7577e5 100644
  
  static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
  				      const struct fuse_inode *fi)
-@@ -1820,7 +1843,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
+@@ -1820,7 +1841,6 @@ int fuse_init_fs_context_submount(struct fs_context *fsc)
  	fsc->ops = &fuse_context_submount_ops;
  	return 0;
  }
@@ -863,7 +930,7 @@ index f13f332..b7577e5 100644
  
  int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
  {
-@@ -1927,7 +1949,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
+@@ -1927,7 +1947,6 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
   err:
  	return err;
  }
@@ -871,7 +938,7 @@ index f13f332..b7577e5 100644
  
  static int fuse_fill_super(struct super_block *sb, struct fs_context *fsc)
  {
-@@ -2082,7 +2103,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
+@@ -2082,7 +2101,6 @@ bool fuse_mount_remove(struct fuse_mount *fm)
  
  	return last;
  }
@@ -879,7 +946,7 @@ index f13f332..b7577e5 100644
  
  void fuse_conn_destroy(struct fuse_mount *fm)
  {
-@@ -2101,7 +2121,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
+@@ -2101,7 +2119,6 @@ void fuse_conn_destroy(struct fuse_mount *fm)
  		mutex_unlock(&fuse_mutex);
  	}
  }
@@ -887,7 +954,7 @@ index f13f332..b7577e5 100644
  
  static void fuse_sb_destroy(struct super_block *sb)
  {
-@@ -2120,7 +2139,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
+@@ -2120,7 +2137,6 @@ void fuse_mount_destroy(struct fuse_mount *fm)
  	fuse_conn_put(fm->fc);
  	kfree_rcu(fm, rcu);
  }
@@ -895,7 +962,7 @@ index f13f332..b7577e5 100644
  
  static void fuse_kill_sb_anon(struct super_block *sb)
  {
-@@ -2137,7 +2155,6 @@ static struct file_system_type fuse_fs_type = {
+@@ -2137,7 +2153,6 @@ static struct file_system_type fuse_fs_type = {
  	.parameters	= fuse_fs_parameters,
  	.kill_sb	= fuse_kill_sb_anon,
  };
@@ -903,7 +970,7 @@ index f13f332..b7577e5 100644
  
  #ifdef CONFIG_BLOCK
  static void fuse_kill_sb_blk(struct super_block *sb)
-@@ -2155,7 +2172,6 @@ static struct file_system_type fuseblk_fs_type = {
+@@ -2155,7 +2170,6 @@ static struct file_system_type fuseblk_fs_type = {
  	.kill_sb	= fuse_kill_sb_blk,
  	.fs_flags	= FS_REQUIRES_DEV | FS_HAS_SUBTYPE | FS_ALLOW_IDMAP,
  };
@@ -911,7 +978,7 @@ index f13f332..b7577e5 100644
  
  static inline int register_fuseblk(void)
  {
-@@ -2264,57 +2280,30 @@ static void fuse_sysfs_cleanup(void)
+@@ -2264,57 +2278,30 @@ static void fuse_sysfs_cleanup(void)
  	kobject_put(fuse_kobj);
  }
  
