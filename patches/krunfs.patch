@@ -287,10 +287,10 @@ index c4f2afd..1b7a049 100644
  	err = -ENOENT;
  	dir = d_find_alias(parent);
 diff --git a/file.c b/file.c
-index 976c0ca..eedeceb 100644
+index 976c0ca..1f70e89 100644
 --- a/file.c
 +++ b/file.c
-@@ -23,12 +23,84 @@
+@@ -23,12 +23,82 @@
  #include <linux/task_io_accounting_ops.h>
  #include <linux/iomap.h>
  
@@ -359,8 +359,6 @@ index 976c0ca..eedeceb 100644
 +		folio_unlock(or->folios[i]);
 +		folio_put(or->folios[i]);
 +	}
-+	if (got > 0)
-+		fuse_invalidate_atime(inode);
 +}
 +
 +/* Returns how many bytes of the file came with the reply. */
@@ -377,7 +375,7 @@ index 976c0ca..eedeceb 100644
  
  	memset(&inarg, 0, sizeof(inarg));
  	inarg.flags = open_flags & ~(O_CREAT | O_EXCL | O_NOCTTY);
-@@ -40,16 +112,24 @@ static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
+@@ -40,16 +110,24 @@ static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
  		inarg.open_flags |= FUSE_OPEN_KILL_SUIDGID;
  	}
  
@@ -412,7 +410,7 @@ index 976c0ca..eedeceb 100644
  }
  
  struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
-@@ -125,9 +205,11 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+@@ -125,9 +203,11 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
  	}
  }
  
@@ -426,7 +424,7 @@ index 976c0ca..eedeceb 100644
  	struct fuse_conn *fc = fm->fc;
  	struct fuse_file *ff;
  	int opcode = isdir ? FUSE_OPENDIR : FUSE_OPEN;
-@@ -154,8 +236,15 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+@@ -154,8 +234,16 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
  		struct fuse_open_out *outargp = &ff->args->open_outarg;
  		int err;
  
@@ -441,10 +439,11 @@ index 976c0ca..eedeceb 100644
 +			if (or.ap.num_folios && !(outargp->open_flags & KRUNFS_OPEN_READ))
 +				fc->no_open_read = true;
 +			outargp->open_flags &= ~KRUNFS_OPEN_READ;
++			ff->read_at_open = err > 0;
  			ff->fh = outargp->fh;
  			ff->open_flags = outargp->open_flags;
  		} else if (err != -ENOSYS) {
-@@ -181,17 +270,23 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+@@ -181,17 +269,23 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
  	return ff;
  }
  
@@ -470,7 +469,17 @@ index 976c0ca..eedeceb 100644
  
  static void fuse_link_write_file(struct file *file)
  {
-@@ -413,7 +508,6 @@ void fuse_sync_release(struct fuse_inode *fi, struct fuse_file *ff,
+@@ -400,6 +494,9 @@ static int fuse_release(struct inode *inode, struct file *file)
+ 	if (fc->writeback_cache)
+ 		write_inode_now(inode, 1);
+ 
++	/* Not at open: the fstat() that usually follows would have to ask the host. */
++	if (((struct fuse_file *)file->private_data)->read_at_open)
++		fuse_invalidate_atime(inode);
+ 	fuse_release_common(file, false);
+ 
+ 	/* return value is ignored by VFS */
+@@ -413,7 +510,6 @@ void fuse_sync_release(struct fuse_inode *fi, struct fuse_file *ff,
  	fuse_prepare_release(fi, ff, flags, FUSE_RELEASE, true);
  	fuse_file_put(ff, true);
  }
@@ -478,7 +487,7 @@ index 976c0ca..eedeceb 100644
  
  /*
   * Scramble the ID space with XTEA, so that the value of the files_struct
-@@ -1752,7 +1846,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
+@@ -1752,7 +1848,6 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
  
  	return res > 0 ? res : err;
  }
@@ -486,7 +495,7 @@ index 976c0ca..eedeceb 100644
  
  static ssize_t __fuse_direct_read(struct fuse_io_priv *io,
  				  struct iov_iter *iter,
-@@ -2774,7 +2867,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
+@@ -2774,7 +2869,6 @@ __poll_t fuse_file_poll(struct file *file, poll_table *wait)
  	}
  	return EPOLLERR;
  }
@@ -495,7 +504,7 @@ index 976c0ca..eedeceb 100644
  /*
   * This is called from fuse_handle_notify() on FUSE_NOTIFY_POLL and
 diff --git a/fuse_i.h b/fuse_i.h
-index 338ebfa..7c433a3 100644
+index 338ebfa..9d6c923 100644
 --- a/fuse_i.h
 +++ b/fuse_i.h
 @@ -14,6 +14,9 @@
@@ -560,7 +569,17 @@ index 338ebfa..7c433a3 100644
  };
  
  struct fuse_conn;
-@@ -895,6 +922,12 @@ struct fuse_conn {
+@@ -307,6 +334,9 @@ struct fuse_file {
+ 
+ 	/** Has flock been performed on this file? */
+ 	bool flock:1;
++
++	/** The host read the file for the reply to OPEN, which moved its atime */
++	bool read_at_open:1;
+ };
+ 
+ struct fuse_release_args {
+@@ -895,6 +925,12 @@ struct fuse_conn {
  	/** Version counter for attribute changes */
  	atomic64_t attr_version;
  
@@ -573,7 +592,7 @@ index 338ebfa..7c433a3 100644
  	/** Version counter for evict inode */
  	atomic64_t evict_ctr;
  
-@@ -1007,6 +1040,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
+@@ -1007,6 +1043,65 @@ static inline struct fuse_inode *get_fuse_inode(const struct inode *inode)
  	return container_of(inode, struct fuse_inode, inode);
  }
  
@@ -639,7 +658,7 @@ index 338ebfa..7c433a3 100644
  static inline u64 get_node_id(struct inode *inode)
  {
  	return get_fuse_inode(inode)->nodeid;
-@@ -1194,6 +1286,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
+@@ -1194,6 +1289,8 @@ u32 fuse_get_cache_mask(struct inode *inode);
   * Initialize the client device
   */
  int fuse_dev_init(void);
@@ -961,27 +980,28 @@ index fdc175e..4ca4762 100644
  long fuse_ioctl_common(struct file *file, unsigned int cmd,
  		       unsigned long arg, unsigned int flags)
 diff --git a/virtio_fs.c b/virtio_fs.c
-index 62ed14d..bee0d95 100644
+index 62ed14d..d9c7a19 100644
 --- a/virtio_fs.c
 +++ b/virtio_fs.c
 @@ -27,6 +27,8 @@
  #include "fuse_dev_i.h"
  
  static unsigned int poll_us;
-+unsigned int krunfs_fast = 479;
++unsigned int krunfs_fast = 991;
 +module_param_named(fast, krunfs_fast, uint, 0644);
  module_param(poll_us, uint, 0644);
  MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
  
-@@ -70,6 +72,7 @@ struct virtio_fs_vq {
+@@ -70,6 +72,8 @@ struct virtio_fs_vq {
  	struct list_head queued_reqs;
  	struct list_head end_reqs;	/* End these requests */
  	struct work_struct dispatch_work;
 +	struct delayed_work kick_work;	/* Kicks for requests nobody waits for */
++	unsigned int unkicked;		/* RELEASEs waiting for the next kick */
  	struct fuse_dev *fud;
  	bool connected;
  	long in_flight;
-@@ -311,8 +314,32 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
+@@ -311,8 +315,32 @@ static void virtio_fs_fiq_release(struct fuse_iqueue *fiq)
  	virtio_fs_put(vfs);
  }
  
@@ -1014,7 +1034,7 @@ index 62ed14d..bee0d95 100644
  	WARN_ON(fsvq->in_flight < 0);
  
  	/* Wait for in flight requests to finish.*/
-@@ -642,7 +669,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -642,7 +670,7 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  	struct scatterlist sg;
  	struct virtqueue *vq;
  	int ret = 0;
@@ -1023,7 +1043,7 @@ index 62ed14d..bee0d95 100644
  	struct virtio_fs_forget_req *req = &forget->req;
  
  	spin_lock(&fsvq->lock);
-@@ -679,7 +706,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
+@@ -679,7 +707,10 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
  
  	if (!in_flight)
  		inc_in_flight_req(fsvq);
@@ -1035,7 +1055,7 @@ index 62ed14d..bee0d95 100644
  	spin_unlock(&fsvq->lock);
  
  	if (notify)
-@@ -1010,6 +1040,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
+@@ -1010,6 +1041,7 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
  	INIT_LIST_HEAD(&fsvq->end_reqs);
  	init_completion(&fsvq->in_flight_zero);
  
@@ -1043,7 +1063,42 @@ index 62ed14d..bee0d95 100644
  	if (vq_type == VQ_REQUEST) {
  		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
  		INIT_WORK(&fsvq->dispatch_work,
-@@ -2187,10 +2218,16 @@ static int __init virtio_fs_init(void)
+@@ -1465,6 +1497,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
+ 	return total_sgs;
+ }
+ 
++/*
++ * Nobody waits for the RELEASE of a file that was only read, so it goes with the next request. Only a
++ * few, as each takes one of the connection's background slots until it is served.
++ */
++static bool virtio_fs_can_wait(struct virtio_fs_vq *fsvq, struct fuse_args *args)
++{
++	const struct fuse_release_in *in = args->in_args[0].value;
++
++	return (krunfs_fast & 512) && args->opcode == FUSE_RELEASE &&
++	       (in->flags & O_ACCMODE) == O_RDONLY && !in->release_flags && fsvq->unkicked < 4;
++}
++
+ /* Add a request to a virtqueue and kick the device */
+ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+ 				 struct fuse_req *req, bool in_flight,
+@@ -1551,7 +1595,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+ 
+ 	if (!in_flight)
+ 		inc_in_flight_req(fsvq);
+-	notify = virtqueue_kick_prepare(vq);
++	if (virtio_fs_can_wait(fsvq, args)) {
++		fsvq->unkicked++;
++		virtio_fs_kick_later(fsvq);
++		notify = false;
++	} else {
++		fsvq->unkicked = 0;
++		notify = virtqueue_kick_prepare(vq);
++	}
+ 
+ 	spin_unlock(&fsvq->lock);
+ 
+@@ -2187,10 +2238,16 @@ static int __init virtio_fs_init(void)
  {
  	int ret;
  
@@ -1061,7 +1116,7 @@ index 62ed14d..bee0d95 100644
  	ret = register_virtio_driver(&virtio_fs_driver);
  	if (ret < 0)
  		goto sysfs_exit;
-@@ -2211,6 +2248,7 @@ unregister_virtio_driver:
+@@ -2211,6 +2268,7 @@ unregister_virtio_driver:
  	unregister_virtio_driver(&virtio_fs_driver);
  sysfs_exit:
  	virtio_fs_sysfs_exit();
@@ -1069,7 +1124,7 @@ index 62ed14d..bee0d95 100644
  	return ret;
  }
  module_init(virtio_fs_init);
-@@ -2221,6 +2259,7 @@ static void __exit virtio_fs_exit(void)
+@@ -2221,6 +2279,7 @@ static void __exit virtio_fs_exit(void)
  	unregister_filesystem(&virtio_fs_type);
  	unregister_virtio_driver(&virtio_fs_driver);
  	virtio_fs_sysfs_exit();

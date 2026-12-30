@@ -88,8 +88,6 @@ static void krunfs_open_read_end(struct inode *inode, struct krunfs_open_read *o
 		folio_unlock(or->folios[i]);
 		folio_put(or->folios[i]);
 	}
-	if (got > 0)
-		fuse_invalidate_atime(inode);
 }
 
 /* Returns how many bytes of the file came with the reply. */
@@ -245,6 +243,7 @@ static struct fuse_file *krunfs_file_open(struct fuse_mount *fm, u64 nodeid,
 			if (or.ap.num_folios && !(outargp->open_flags & KRUNFS_OPEN_READ))
 				fc->no_open_read = true;
 			outargp->open_flags &= ~KRUNFS_OPEN_READ;
+			ff->read_at_open = err > 0;
 			ff->fh = outargp->fh;
 			ff->open_flags = outargp->open_flags;
 		} else if (err != -ENOSYS) {
@@ -495,6 +494,9 @@ static int fuse_release(struct inode *inode, struct file *file)
 	if (fc->writeback_cache)
 		write_inode_now(inode, 1);
 
+	/* Not at open: the fstat() that usually follows would have to ask the host. */
+	if (((struct fuse_file *)file->private_data)->read_at_open)
+		fuse_invalidate_atime(inode);
 	fuse_release_common(file, false);
 
 	/* return value is ignored by VFS */

@@ -334,6 +334,9 @@ struct fuse_file {
 
 	/** Has flock been performed on this file? */
 	bool flock:1;
+
+	/** The host read the file for the reply to OPEN, which moved its atime */
+	bool read_at_open:1;
 };
 
 struct fuse_release_args {

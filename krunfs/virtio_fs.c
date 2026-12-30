@@ -27,7 +27,7 @@
 #include "fuse_dev_i.h"
 
 static unsigned int poll_us;
-unsigned int krunfs_fast = 479;
+unsigned int krunfs_fast = 991;
 module_param_named(fast, krunfs_fast, uint, 0644);
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Busy-wait up to this many microseconds for the reply to a synchronous request (0: off)");
@@ -73,6 +73,7 @@ struct virtio_fs_vq {
 	struct list_head end_reqs;	/* End these requests */
 	struct work_struct dispatch_work;
 	struct delayed_work kick_work;	/* Kicks for requests nobody waits for */
+	unsigned int unkicked;		/* RELEASEs waiting for the next kick */
 	struct fuse_dev *fud;
 	bool connected;
 	long in_flight;
@@ -1496,6 +1497,18 @@ static unsigned int sg_init_fuse_args(struct scatterlist *sg,
 	return total_sgs;
 }
 
+/*
+ * Nobody waits for the RELEASE of a file that was only read, so it goes with the next request. Only a
+ * few, as each takes one of the connection's background slots until it is served.
+ */
+static bool virtio_fs_can_wait(struct virtio_fs_vq *fsvq, struct fuse_args *args)
+{
+	const struct fuse_release_in *in = args->in_args[0].value;
+
+	return (krunfs_fast & 512) && args->opcode == FUSE_RELEASE &&
+	       (in->flags & O_ACCMODE) == O_RDONLY && !in->release_flags && fsvq->unkicked < 4;
+}
+
 /* Add a request to a virtqueue and kick the device */
 static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
 				 struct fuse_req *req, bool in_flight,
@@ -1582,7 +1595,14 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
 
 	if (!in_flight)
 		inc_in_flight_req(fsvq);
-	notify = virtqueue_kick_prepare(vq);
+	if (virtio_fs_can_wait(fsvq, args)) {
+		fsvq->unkicked++;
+		virtio_fs_kick_later(fsvq);
+		notify = false;
+	} else {
+		fsvq->unkicked = 0;
+		notify = virtqueue_kick_prepare(vq);
+	}
 
 	spin_unlock(&fsvq->lock);
 
